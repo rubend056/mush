@@ -7600,15 +7600,37 @@ fn command_arg(args: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The `description` argument as the model wrote it: an optional one-line label
-/// that stands in for the raw command wherever the call is shown, and never
-/// reaches the shell. An absent, blank or non-string value is no label at all,
-/// so the display falls back to the command's own derived ask.
+/// The most words the `description` decoration carries: the trim is
+/// display's own, so a model that writes a sentence is cut to a label.
+const DESCRIPTION_WORDS: usize = 4;
+
+/// The columns the `description` decoration may take on the row: enough for
+/// four ordinary words, and a cap so one long token cannot eat the ask
+/// column.
+const DESCRIPTION_COLUMNS: usize = 24;
+
+/// The `description` argument as the expanded view's subtitle: an optional
+/// one-line label, trimmed to at most [`DESCRIPTION_WORDS`] words (an `…`
+/// says the model wrote more) and cut to [`DESCRIPTION_COLUMNS`] columns so
+/// one long token cannot eat the row, then defanged with [`sanitize`] like
+/// every other piece of model text the pane paints. It never reaches the
+/// shell and never replaces the command's ask — it is a decoration painted
+/// under the call's header when it is expanded, not what the call asked — so
+/// an absent, blank or non-string value is no description at all.
 fn description_arg(args: &Value) -> Option<String> {
-    args.get("description")
-        .and_then(Value::as_str)
-        .map(first_line)
-        .filter(|label| !label.trim().is_empty())
+    let text = args.get("description").and_then(Value::as_str)?;
+    let line = sanitize(&first_line(text));
+    let mut words: Vec<&str> = line.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let trimmed = words.len() > DESCRIPTION_WORDS;
+    words.truncate(DESCRIPTION_WORDS);
+    let mut label = words.join(" ");
+    if trimmed {
+        label.push('…');
+    }
+    Some(truncate(&label, DESCRIPTION_COLUMNS))
 }
 
 /// Whether the call asked for a job from the start: the current
@@ -7652,16 +7674,15 @@ fn control_arg(args: &Value, text_columns: Option<usize>) -> Option<String> {
 /// What the arguments say, before the text is made safe to paint.
 ///
 /// The label's own reading: one row, so a long command or brief is cut to the
-/// columns a row can spare. The compact log reads the same arguments through the
-/// same field readers ([`path_arg`], [`command_arg`], [`brief_arg`],
-/// [`control_arg`]) but keeps the facts this reading cuts away — a read's
-/// window — in [`digest`].
+/// columns a row can spare. A shell call's optional `description` is not read
+/// here: it is decoration beside the command, not what the call asked
+/// ([`description_arg`]), so the label and the tree keep the command. The
+/// compact log reads the same arguments through the same field readers
+/// ([`path_arg`], [`command_arg`], [`brief_arg`], [`control_arg`]) but keeps
+/// the facts this reading cuts away — a read's window — in [`digest`].
 fn read_args(args: &Value) -> String {
     if let Some(path) = path_arg(args) {
         return path;
-    }
-    if let Some(description) = description_arg(args) {
-        return truncate(&description, 50);
     }
     if let Some(command) = command_arg(args) {
         // The *first line*, with whitespace collapsed. Truncating the raw string
@@ -7843,6 +7864,15 @@ pub struct CallFacts {
     /// events), the title a spawn gave its child, and the one target a wait
     /// named. Never cut: the painter owns the pane's columns (the call grid).
     pub ask: String,
+    /// The `description` the model sent beside a `shell` call, as the expanded
+    /// view's subtitle: trimmed to at most four words (`…` says more were cut),
+    /// capped to [`DESCRIPTION_COLUMNS`] columns, and defanged like the ask
+    /// ([`description_arg`]). `None` for every other tool and for a shell call
+    /// with no description. It is never the ask and never part of the shell's
+    /// stage grammar: the command stays what the call asked and what really
+    /// ran, the unfolded view paints this decoration as a dim em-dash subtitle
+    /// under the header, and the compact log never paints it.
+    pub description: Option<String>,
     /// The directory the call's own leading `cd` named, where that is not the
     /// workspace root: `[.mush/wt/198]`, the chip the pane paints at the row's
     /// head ([`crate::app`]'s call grid). The ask does not carry it — the
@@ -7990,6 +8020,10 @@ pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root: &Path) -
     // The one call whose ask can name a directory of its own: the `cd` a shell
     // line opens with is where it ran and not what it asked ([`command_ask`]).
     let mut cwd = None;
+    // The one call that may carry a description decoration: a shell's
+    // `description` is painted as the expanded view's subtitle, never as the
+    // ask.
+    let mut description = None;
     let (ask, outcome, measure, details) = match name {
         ToolName::EditFile => {
             let (outcome, measure) = edit_reading(args, ok);
@@ -8019,6 +8053,7 @@ pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root: &Path) -
             let (outcome, measure) = command_reading(ok);
             let (ask, dir) = command_ask(args, root);
             cwd = dir;
+            description = description_arg(args);
             (ask, outcome, measure, command_details(ok))
         }
         ToolName::SpawnAgent => (brief_ask(args), spawn_outcome(ok), None, spawn_details(ok)),
@@ -8038,6 +8073,9 @@ pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root: &Path) -
         // come off a result the actor sanitized on its way in, and are read the
         // same way a painted row is — the painter truncates, which sanitizes.
         ask: sanitize(&ask),
+        // The description is already trimmed and sanitized by its own reader
+        // ([`description_arg`]); it rides the row as decoration, never the ask.
+        description,
         // The chip is not the ask and is not sanitized with it: it is a
         // workspace path the pane brackets ([`crate::app`]'s call grid), and
         // the ask's own defanging has nothing to say about it.
@@ -8067,6 +8105,7 @@ pub(crate) fn call_digest(
     let Some(name) = ToolName::parse(name) else {
         return CallFacts {
             ask: summarize_args(arguments),
+            description: None,
             cwd: None,
             outcome: result.and_then(failure),
             measure: None,
@@ -8179,16 +8218,16 @@ fn usages_ask(args: &Value) -> String {
     }
 }
 
-/// A command's ask: the `description` the model gave, or the command's first
-/// line with the one `cd` that says where it ran split off ([`strip_cd`]) and
-/// the output-shaping tail dropped — and the two flags that change what the
-/// call *is* appended, `· background` for `run_in_background` (or its legacy
-/// `detach` alias), `· exclusive` for an `exclusive`. It answers with the ask
-/// and the directory the `cd` named, where it named one of its own.
+/// A command's ask: the command's first line with the one `cd` that says
+/// where it ran split off ([`strip_cd`]) and the output-shaping tail dropped —
+/// and the two flags that change what the call *is* appended, `· background`
+/// for `run_in_background` (or its legacy `detach` alias), `· exclusive` for
+/// an `exclusive`. It answers with the ask and the directory the `cd` named,
+/// where it named one of its own.
 ///
-/// The description is display-only: it replaces the command in the row the
-/// human reads and never reaches the shell, so the command's own `cd` still
-/// yields the cwd chip and the flags still say what the call is.
+/// The optional `description` is not part of the ask and never consulted here:
+/// it is a subtitle decoration the digest carries beside the command
+/// ([`CallFacts::description`]), so the row always says what really ran.
 ///
 /// Every command already runs with the workspace root as its cwd
 /// ([`run_shell`]), so `cd <root> && cargo test` asks for exactly what
@@ -8209,10 +8248,7 @@ fn command_ask(args: &Value, root: &Path) -> (String, Option<String>) {
         .map(|c| first_line(&c))
         .unwrap_or_default();
     let (cwd, rest) = strip_cd(&command, root);
-    let mut ask = match description_arg(args) {
-        Some(description) => description,
-        None => strip_shaping(&rest),
-    };
+    let mut ask = strip_shaping(&rest);
     if background_requested(args) {
         ask.push_str(" · background");
     }
@@ -9373,18 +9409,59 @@ mod tests {
         assert_eq!(summarize(&json!({"command": "ls -la"})), "ls -la");
         assert_eq!(
             summarize(&json!({"command": "cargo test", "description": "run the suite"})),
-            "run the suite"
+            "cargo test",
+            "a description is decoration; the label keeps the command"
         );
         assert_eq!(
             summarize(&json!({"command": "ls -la", "description": "  "})),
             "ls -la",
-            "a blank description falls back to the command"
+            "a blank description changes nothing"
         );
         assert_eq!(
             summarize(&json!({"brief": "fix the parser"})),
             "fix the parser"
         );
         assert_eq!(summarize(&json!({})), "");
+    }
+
+    /// The `description` argument is a decoration, not the ask: trimmed to at
+    /// most four words with `…` for the rest, capped to [`DESCRIPTION_COLUMNS`]
+    /// columns so one long token cannot eat the row, and defanged like every
+    /// other model argument. Absent, blank and non-string values are none.
+    #[test]
+    fn a_description_decoration_is_four_words_and_capped_columns() {
+        assert_eq!(DESCRIPTION_WORDS, 4);
+        assert_eq!(DESCRIPTION_COLUMNS, 24);
+        assert_eq!(
+            description_arg(&json!({"description": "run the whole test suite now"})).as_deref(),
+            Some("run the whole test…"),
+            "five words keep four and say more stood behind them"
+        );
+        assert_eq!(
+            description_arg(&json!({"description": "one two three four"})).as_deref(),
+            Some("one two three four"),
+            "four words are painted as written"
+        );
+        assert_eq!(
+            description_arg(&json!({"description": "run tests"})).as_deref(),
+            Some("run tests")
+        );
+        assert_eq!(
+            description_arg(&json!({"description": "  run   the  tests  "})).as_deref(),
+            Some("run the tests"),
+            "whitespace is collapsed into single spaces"
+        );
+        let capped = description_arg(&json!({"description": "x".repeat(80)})).unwrap();
+        assert_eq!(capped.chars().count(), DESCRIPTION_COLUMNS);
+        assert!(capped.ends_with('…'), "the cap says it cut: {capped:?}");
+        assert_eq!(
+            description_arg(&json!({"description": "say hi\u{1b}[2J"})).as_deref(),
+            Some("say hi"),
+            "the decoration is defanged like every other model argument"
+        );
+        assert_eq!(description_arg(&json!({"description": "  \n  "})), None);
+        assert_eq!(description_arg(&json!({"description": 7})), None);
+        assert_eq!(description_arg(&json!({})), None);
     }
 
     /// One row of [`a_digest_for_every_tool`]'s table: the tool and its
@@ -9888,8 +9965,8 @@ mod tests {
         );
         let exclusive = json!({"command": "cargo test", "exclusive": true});
         assert_eq!(ask(ToolName::Shell, exclusive), "cargo test · exclusive");
-        // A description replaces the raw command in the ask and keeps the
-        // chips that say how the call ran.
+        // A description is decoration beside the command, never the ask: the
+        // command stays what the call asked, shaping dropped and flags kept.
         let described = json!({
             "command": "cargo test 2>&1 | tail -20",
             "description": "run the whole suite",
@@ -9898,8 +9975,58 @@ mod tests {
         });
         assert_eq!(
             ask(ToolName::Shell, described),
-            "run the whole suite · background · exclusive"
+            "cargo test · background · exclusive"
         );
+    }
+
+    /// A shell call's `description` is a decoration beside the command and
+    /// never the ask: the digest carries the command (with its flags) in `ask`
+    /// and the trimmed description in its own field, `summarize`/`summarize_args`
+    /// keep the command, and the raw transcript road ([`call_digest`]) paints
+    /// the description too.
+    #[test]
+    fn a_shell_description_is_a_decoration_beside_the_command() {
+        let root = Path::new("/w");
+        let args = json!({
+            "command": "cargo test 2>&1 | tail -20",
+            "description": "run the whole suite",
+            "run_in_background": true,
+            "exclusive": true
+        });
+        let facts = digest(ToolName::Shell, &args, None, root);
+        assert_eq!(facts.ask, "cargo test · background · exclusive");
+        assert_eq!(facts.description.as_deref(), Some("run the whole suite"));
+        assert_eq!(summarize(&args), "cargo test 2>&1 | tail -20");
+        assert_eq!(
+            summarize_args(&args.to_string()),
+            "cargo test 2>&1 | tail -20",
+            "the tree label keeps the command too"
+        );
+        let from_transcript = call_digest("shell", &args.to_string(), None, root);
+        assert_eq!(from_transcript.ask, "cargo test · background · exclusive");
+        assert_eq!(
+            from_transcript.description.as_deref(),
+            Some("run the whole suite"),
+            "a transcript replayed from its raw arguments paints the description"
+        );
+        // More than four words are trimmed in the field the row reads.
+        let long = digest(
+            ToolName::Shell,
+            &json!({"command": "cargo test", "description": "run the whole test suite now"}),
+            None,
+            root,
+        );
+        assert_eq!(long.ask, "cargo test");
+        assert_eq!(long.description.as_deref(), Some("run the whole test…"));
+        // No other tool carries a description, even if its arguments do.
+        let read = digest(
+            ToolName::ReadFile,
+            &json!({"path": "src/a.rs", "description": "read it"}),
+            None,
+            root,
+        );
+        assert_eq!(read.description, None);
+        assert_eq!(read.ask, "src/a.rs");
     }
 
     /// An outline with nothing to sketch is a fact, not a failure: the sentence
@@ -10581,7 +10708,12 @@ mod tests {
         );
         assert_eq!(
             summarize_args(r#"{"command":"echo hi","description":"say\u001b[2Jhi"}"#),
-            "sayhi",
+            "echo hi",
+            "a description is decoration and never replaces the command"
+        );
+        assert_eq!(
+            description_arg(&json!({"description": "say\u{1b}[2Jhi"})).as_deref(),
+            Some("sayhi"),
             "the description is defanged like every other model argument"
         );
         assert_eq!(
@@ -19435,11 +19567,12 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// A `description` is display-only: it stands in for the raw command in
-    /// the ask and the label, is sanitized like any model text, and never
-    /// changes what runs — the spawned command is the `command` alone.
+    /// A `description` is display-only decoration: it never stands in for the
+    /// raw command in the ask or the label, is sanitized like any model text,
+    /// and never changes what runs — the spawned command is the `command`
+    /// alone.
     #[test]
-    fn a_description_labels_the_call_without_changing_what_runs() {
+    fn a_description_decorates_the_call_without_changing_what_runs() {
         let machine = Arc::new(ScriptedMachine::new().runs(Script::exits(0).says("ok")));
         let clock = Arc::new(Advanceable::new());
         let (actor, _mailbox) = scripted_tools_actor("description", machine.clone(), clock);
@@ -19459,13 +19592,15 @@ mod tests {
         );
         assert_eq!(
             summarize(&args),
-            "say hi",
-            "the label is the description, sanitized"
+            "echo hi",
+            "the label is the command, not the decoration"
         );
+        let facts = digest(ToolName::Shell, &args, Some(&report), actor.ws.root());
+        assert_eq!(facts.ask, "echo hi", "the digest ask is the command");
         assert_eq!(
-            digest(ToolName::Shell, &args, Some(&report), actor.ws.root()).ask,
-            "say hi",
-            "the digest ask is the description, sanitized"
+            facts.description.as_deref(),
+            Some("say hi"),
+            "the decoration is the description, sanitized"
         );
         let _ = fs::remove_dir_all(actor.ws.root());
     }

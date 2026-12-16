@@ -213,7 +213,7 @@ delegation tool, and three that manage what an agent started:
 | `write_file` | `path`, `content` | create or replace a whole file, parent directories included; the answer is one line naming what it replaced; the workspace root itself is refused |
 | `list_files` | `path?` | the files under a path, one per line in the walk's own order (the cap ends the walk, so there is no global sort); build and VCS directories are skipped, as is `.mush` — mush's own state, session and pastes and the isolated children's checkouts among it, so a listing is the work and not the bookkeeping (a path under it is still opened by name, and a listing asked for `.mush` still descends into it); capped at `LIST_LIMIT` names with the way past it |
 | `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — the walk is the whole workspace, and a narrower question is `shell`'s (`rg -n -w`) — and no word toggle exists anywhere: the word is the rule above |
-| `shell` | `command`, `description?`, `run_in_background?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); `description` is an optional 5–10 word label shown in the call row instead of the raw command; a command that outlives `CMD_DETACH_AFTER` (10 s) detaches into a job by itself and a job is killed after 4h, `run_in_background` starts a job at once (the old `detach` key is still read as an alias), `exclusive` takes the machine lock (§5.6); 120 s timeout (the fallback when the job budget is full), output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so |
+| `shell` | `command`, `description?`, `run_in_background?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); `description` is an optional at-most-4-word label painted dim as an em-dash subtitle under the call when it is expanded — the compact log never shows it and the command stays the ask; a command that outlives `CMD_DETACH_AFTER` (10 s) detaches into a job by itself and a job is killed after 4h, `run_in_background` starts a job at once (the old `detach` key is still read as an alias), `exclusive` takes the machine lock (§5.6); 120 s timeout (the fallback when the job budget is full), output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so |
 | `spawn_agent` | `brief`, `title?`, `base?` | a new agent with its own transcript; `title` names its row, and `base` forks a worktree on `mush/<id>` for it (§5.5) |
 | `status` | — | your children and your jobs in one listing — your own jobs (running and recently ended) plus the live jobs a direct child started, owner-tagged — with each child's state and branch, each job's state, age and command; `✉` marks a result you have not read; a listing, not a delivery — `wait` hands results over |
 | `control` | `id`, `action`, `text?` | stop or message one, naming it as `status` prints it (`2` for a child, `c2` for a job): a job may be your own or a direct child's, a Stop on a child cascades to its descendants, and a job can only be stopped |
@@ -685,18 +685,24 @@ rule — the paragraphs below.
 
 The ask is built from the call's own arguments — a path shown relative to the
 workspace, a read's window (`text.rs 1408→1530`), a command's leading `cd <dir> &&`
-(below) and its trailing output
-shaping (`2>&1`, `2>/dev/null`, `| cat`, `| head -N`, `| tail -N`) stripped,
-because what the shaping cost is already in the payload's line count; a
-command that carries a `description` reads as that label instead. A `wait`
-names the one target it waited on (`⧗ #2`, `⧗ c3`) and a bare `⧗` waits on
-everything; a `spawn_agent` reads as the child's `title` where it was given one
-and as the brief's first line where it was not (`↳ table layout fixes`); a
-command that ran in the background or exclusively says so, dim, after its ask
-(`❯ cargo test · background`). The mark is the row's one bright thing and the
-call's named target keeps the ask's colour — a path, a symbol, a command's
-program per stage — while what *qualifies* it goes dim: a read's window, a
-command's arguments, those flags. A call
+(below) and its trailing output shaping (`2>&1`, `2>/dev/null`, `| cat`,
+`| head -N`, `| tail -N`) stripped, because what the shaping cost is already in
+the payload's line count. A shell call's optional `description` is decoration,
+not the ask: the command stays what really ran, and the compact log never
+paints the description at all. The unfolded view paints it as a dim em-dash
+subtitle row directly under the call's header, in the mark's blank rather than
+the `│ ` gutter — so every gutter row below it is output or a detail —
+trimmed to at most four words (`…` says the model wrote more) and cut to the
+pane's columns with `…`, its dash and blank kept; below a tiny floor of word
+columns the row is dropped whole, and it is never stage-split on its `;`, `|`
+or `&&`. A `wait` names the one target it waited on (`⧗ #2`, `⧗ c3`) and a bare
+`⧗` waits on everything; a `spawn_agent` reads as the child's `title` where it
+was given one and as the brief's first line where it was not (`↳ table layout
+fixes`); a command that ran in the background or exclusively says so, dim,
+after its ask (`❯ cargo test · background`). The mark is the row's one bright
+thing and the call's named target keeps the ask's colour — a path, a symbol, a
+command's program per stage — while what *qualifies* it goes dim: a read's
+window, a command's arguments, those flags. A call
 whose arguments as sent are 300 bytes or more wears their size after the ask,
 dim and parenthesised — `❯ python3 - <<'PY' (3KB)` — and the marker is reserved
 **before** the ask is cut, so a long command's own size is never eaten by the
@@ -777,15 +783,19 @@ painted under the call's header, dim, at the two columns the header's mark
 stands in — a read's `of 9000L`, a usages answer's
 `declaration at src/a.rs:12`, a command's `stderr
 2L`, a spawn's `mush/188 · .mush/wt/188`, the text a writer's ask carries
-(above) — and a result's payload is painted at
-that same `│ `, every row of it, so a call reads as one block and a wrapped line
-of output hangs visibly under the row it continues. Nothing blank stands *inside*
-a call: the header, its detail rows and its payload are one turn's own rows, and
-a turn that said words closes them with the blank **before** its own calls, so
-prose is never glued to the call above it and a call's block never wears an
-empty row under it — a result paints no closing blank at all, and in the compact
-log a result's one kept row is the failure row, so consecutive call turns read
-as one dense list. mush's own report of a spawned child is not painted under its
+(above), a shell's `description` subtitle — and a result's payload is painted
+at that same `│ `, every row of it, so a wrapped line of output hangs visibly
+under the row it continues. In the unfolded view one blank now stands *inside*
+a call — between the call's header block (ask, subtitle, detail rows) and the
+result's `│ ` payload block — and that is the boundary between the call and
+what it printed: a failure (`! error: …`) keeps its mark and gets no leading
+blank, and a batch of results gets one blank before its first payload and none
+between the payloads. A turn that said words closes them with the blank
+**before** its own calls, so prose is never glued to the call above it, and the
+closing blank stays after the last result of a run; the compact log still
+paints neither the payload nor any blank, and a result's one kept row there is
+the failure row, so consecutive call turns read as one dense list. mush's own
+report of a spawned child is not painted under its
 call at all: the row already says `#185 on mush/185` and the detail row names the
 worktree, so a spawned child is one row. A read's payload wears its file's own
 line numbers where the call named a

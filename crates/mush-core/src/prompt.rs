@@ -327,7 +327,7 @@ pub fn tool_schemas() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Sh command." },
-                    "description": { "type": "string", "description": "Optional. A 5\u{2013}10 word label for the transcript row, shown instead of the raw command." },
+                    "description": { "type": "string", "description": "Optional. At most 4 words naming the call, shown dimmed when the call is expanded; the command stays the ask." },
                     "run_in_background": { "type": "boolean", "description": "Return at once; it keeps running as a job (a server, a watch) and you are told when it finishes." },
                     "exclusive": { "type": "boolean", "description": "Own the machine while it runs: siblings are refused, not interleaved." }
                 },
@@ -506,6 +506,15 @@ mod tests {
             "the aligned argument list: {properties:?}"
         );
         assert_eq!(parameters["required"], json!(["command"]));
+        let described = properties["description"]["description"].as_str().unwrap();
+        assert!(
+            described.contains("4 words") && described.contains("expanded"),
+            "the description argument names its trim and where it shows: {described}"
+        );
+        assert!(
+            described.contains("dimmed") && described.contains("command stays the ask"),
+            "the description is dimmed and the command stays the ask: {described}"
+        );
         assert!(
             !properties.contains_key("timeout"),
             "no timeout argument: CMD_TIMEOUT_SECS is the fallback alone"

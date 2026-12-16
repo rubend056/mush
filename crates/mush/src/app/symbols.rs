@@ -301,6 +301,7 @@ impl Symbols {
             };
             let facts = CallFacts {
                 ask: ask.to_string(),
+                description: None,
                 cwd: None,
                 outcome: outcome.map(|text| CallOutcome {
                     text: text.to_string(),

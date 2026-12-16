@@ -126,6 +126,15 @@
 //! command already runs there) and a subdirectory is shown workspace-relative;
 //! it is recovered from the command the model wrote, never guessed.
 //!
+//! **The description is an expanded view's subtitle, not the ask.** A `shell`
+//! call may carry a `description` ([`CallFacts::description`]); the row still
+//! paints the command as the ask, and the compact log never paints the
+//! description at all. The unfolded view paints it as a dim row directly under
+//! the call's header — in the mark's blank and led by an em dash (`  — label`),
+//! not the `│ ` gutter, so it reads as the call's own note and every gutter row
+//! below it is output or a detail — trimmed to at most four words and cut to
+//! the pane's columns ([`details`]). It never enters the shell's stage grammar.
+//!
 //! **The script a call carries.** A `shell` whose first line opens a
 //! heredoc — `python3 - <<'PY'`, `git commit -F - <<'EOF'` — holds the actual
 //! work in its arguments' *later* lines, which no row of the ask could show
@@ -258,6 +267,12 @@ const ARGUMENT_MARKER: usize = 300;
 /// not a row, so a pane that narrow clips the ask the way it always did (the
 /// compact row's own cut) rather than growing a column a line.
 const WRAP_FLOOR: usize = 4;
+
+/// The least columns of description text the subtitle leaves behind its
+/// mark-width blank and `— ` prefix: below this the row would be a dash and a
+/// fragment, so the subtitle is dropped whole (the same four columns
+/// [`WRAP_FLOOR`] keeps for a wrapped ask's body).
+const SUBTITLE_FLOOR: usize = 4;
 
 /// The columns of ask the cwd chip must leave behind the mark before a row
 /// wears it: the chip is a fact *about* the line and never the line, so where
@@ -1320,13 +1335,16 @@ fn painted_width(spans: &[Span<'_>]) -> usize {
         .sum()
 }
 
-/// The dim rows the unfolded view paints under a call's header: the ask's own
-/// rows, derived from the call's arguments by [`ask_rows`] — the **script** of
-/// a heredoc, the replacement or content of the two file writers — and then the
-/// result's own fact rows — each at the block's own **gutter**
-/// ([`crate::app::symbols`]'s pipe) and cut to what the pane has left of it.
-/// The compact log paints none of them: its one row per call is the header, and
-/// these are what the human reads when the call is open.
+/// The dim rows the unfolded view paints under a call's header: first the
+/// **description** subtitle where the call carries one — in the mark's blank,
+/// not the `│ ` gutter, led by an em dash (`  — label`), so it reads as the
+/// call's own note — then the ask's own rows, derived from the call's arguments
+/// by [`ask_rows`] — the **script** of a heredoc, the replacement or content of
+/// the two file writers — and then the result's own fact rows, each at the
+/// block's own **gutter** ([`crate::app::symbols`]'s pipe) and cut to what the
+/// pane has left of it. The compact log paints none of them: its one row per
+/// call is the header, and these are what the human reads when the call is
+/// open.
 ///
 /// The gutter is the same one the result's payload wears ([`crate::app::chat`]
 /// paints it through the same constant), so the header, its facts and the dump
@@ -1358,14 +1376,37 @@ pub(crate) fn details(
         take => format!("{}{}", PIPE, " ".repeat(take - 1)),
     };
     let budget = width.saturating_sub(gutter);
-    rows.iter()
-        .chain(facts.details.iter())
-        .map(|row| {
+    let subtitle = facts
+        .description
+        .as_deref()
+        .filter(|text| !text.is_empty())
+        .and_then(|text| {
+            // The subtitle stands in the mark's blank and not the gutter, led by
+            // an em dash: every `│ ` row below it is output or a detail, and
+            // this row reads as the call's own note. Its dash and blank are
+            // reserved before the text is cut, so a narrow pane keeps them and
+            // cuts the words with `…`; below [`SUBTITLE_FLOOR`] columns of words
+            // the row is dropped whole rather than painted as a bare dash.
+            let blank_w = gutter.min(width);
+            let blank = " ".repeat(blank_w);
+            let lead = blank_w + UnicodeWidthStr::width("— ");
+            let room = width.saturating_sub(lead);
+            if room < SUBTITLE_FLOOR {
+                return None;
+            }
+            Some(Line::from(Span::styled(
+                format!("{blank}— {}", truncate(text, room)),
+                dim(),
+            )))
+        });
+    subtitle
+        .into_iter()
+        .chain(rows.iter().chain(facts.details.iter()).map(|row| {
             Line::from(Span::styled(
                 format!("{pad}{}", truncate(row, budget)),
                 dim(),
             ))
-        })
+        }))
         .collect()
 }
 
@@ -1630,7 +1671,7 @@ fn tone_style(tone: Tone) -> Style {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::CallOutcome;
+    use crate::agent::{digest, CallOutcome};
     fn call(name: &str) -> ToolCall {
         ToolCall {
             id: "c1".into(),
@@ -1762,6 +1803,7 @@ mod tests {
         });
         CallFacts {
             ask: ask.into(),
+            description: None,
             cwd: None,
             outcome: outcome.map(|text| CallOutcome {
                 text: text.into(),
@@ -1819,6 +1861,216 @@ mod tests {
         CallFacts {
             cwd: Some(cwd.to_string()),
             ..facts
+        }
+    }
+
+    /// The same facts with a description decoration ([`CallFacts::description`])
+    /// already trimmed and sanitized the way the digest's reader hands it out.
+    fn described(mut facts: CallFacts, description: &str) -> CallFacts {
+        facts.description = Some(description.to_string());
+        facts
+    }
+
+    /// A `shell` call carrying `args` as its own JSON, for the description
+    /// tests where the digest reader and the painter share the arguments.
+    fn shell_call(args: serde_json::Value) -> ToolCall {
+        call_for("shell", &args.to_string())
+    }
+
+    /// The compact log never paints the description: its one row is
+    /// byte-for-byte the row it was without one, in both views' headers.
+    #[test]
+    fn the_compact_log_never_paints_the_description() {
+        let plain = facts("cargo test -p mush", Some("exit 3"), Some("41L 1.2KB"));
+        let described = described(plain.clone(), "run the suite");
+        for width in [20, 40, 60, 90, 140] {
+            assert_eq!(
+                painted(&one(&call("shell"), &described, width, "❯ ")),
+                painted(&one(&call("shell"), &plain, width, "❯ ")),
+                "width {width}: the compact row ignores the description"
+            );
+            assert_eq!(
+                painted(&many(&call("shell"), &described, width, "❯ ")),
+                painted(&many(&call("shell"), &plain, width, "❯ ")),
+                "width {width}: the header never carries the description"
+            );
+            assert!(!painted(&one(&call("shell"), &described, width, "❯ "))
+                .iter()
+                .any(|row| row.contains("run the suite")));
+        }
+        // The command is still the ask.
+        let row = text(&one(&call("shell"), &described, 90, "❯ ")[0]);
+        assert!(row.starts_with("❯ cargo test -p mush"), "{row:?}");
+    }
+
+    /// The expanded view paints the description as a dim em-dash subtitle row
+    /// directly under the header, in the mark's blank and not the `│ ` gutter,
+    /// before the ask's own block rows and the result's detail rows.
+    #[test]
+    fn an_expanded_call_paints_the_description_as_a_subtitle_first() {
+        let mut facts = described(
+            facts("cargo test", Some("exit 3"), Some("41L 1.2KB")),
+            "read label readers",
+        );
+        facts.details = vec!["of 812L".into()];
+        let rows = details(&call("shell"), &facts, 60, "❯ ");
+        assert_eq!(
+            painted(&rows),
+            vec!["  — read label readers", "│ of 812L"],
+            "the subtitle leads the detail rows"
+        );
+        assert_eq!(rows[0].spans.len(), 1);
+        assert_eq!(rows[0].spans[0].style, dim(), "dim, with no italic");
+        assert_eq!(rows[0].spans[0].style.fg, Some(Color::DarkGray));
+        assert!(!rows[0].spans[0]
+            .style
+            .add_modifier
+            .contains(ratatui::style::Modifier::ITALIC));
+        assert!(!painted(&rows)[0].starts_with('│'));
+        assert!(painted(&rows)[1].starts_with("│ "));
+
+        // The ask's own block (a heredoc script) comes after the subtitle too.
+        let script = call_for(
+            "shell",
+            &serde_json::json!({ "command": "python3 - <<'PY'\nprint(1)\nPY" }).to_string(),
+        );
+        let script_rows = details(&script, &facts, 60, "❯ ");
+        assert_eq!(painted(&script_rows)[0], "  — read label readers");
+        assert_eq!(painted(&script_rows)[1], "│ script 1L · input, not output");
+        assert_eq!(painted(&script_rows)[2], "│ print(1)");
+        assert_eq!(painted(&script_rows)[3], "│ of 812L");
+        // The header itself is the command alone.
+        let header = many(&call("shell"), &facts, 60, "❯ ");
+        assert!(text(&header[0]).starts_with("❯ cargo test"));
+        assert!(!text(&header[0]).contains("read label readers"));
+    }
+
+    /// What the reader trimmed is what the subtitle paints: four words with
+    /// `…` for the rest, a long token capped at the column cap with `…`, and
+    /// escape sequences defanged.
+    #[test]
+    fn the_subtitle_shows_the_trimmed_capped_sanitized_description() {
+        let root = std::path::Path::new("/w");
+        let trimmed = digest(
+            ToolName::Shell,
+            &serde_json::json!({ "command": "ls", "description": "one two three four five" }),
+            None,
+            root,
+        );
+        let rows = details(&call("shell"), &trimmed, 90, "❯ ");
+        assert_eq!(painted(&rows), vec!["  — one two three four…"]);
+        assert!(!painted(&rows)[0].contains("five"));
+
+        let long = "x".repeat(80);
+        let capped = digest(
+            ToolName::Shell,
+            &serde_json::json!({ "command": "ls", "description": long }),
+            None,
+            root,
+        );
+        let rows = details(&call("shell"), &capped, 90, "❯ ");
+        assert_eq!(
+            UnicodeWidthStr::width(painted(&rows)[0].as_str()),
+            2 + 2 + 24,
+            "the reader's 24-column cap holds behind the blank and the dash"
+        );
+        assert!(painted(&rows)[0].ends_with('…'));
+
+        let hostile = digest(
+            ToolName::Shell,
+            &serde_json::json!({ "command": "ls", "description": "say hi\u{1b}[2J" }),
+            None,
+            root,
+        );
+        let rows = details(&call("shell"), &hostile, 90, "❯ ");
+        assert_eq!(painted(&rows), vec!["  — say hi"]);
+    }
+
+    /// A `;` or `|` in the description is plain subtitle text: it never stages
+    /// or splits the ask, and the subtitle stays one dim span.
+    #[test]
+    fn a_description_never_stage_splits_or_gains_seam_roles() {
+        let args = serde_json::json!({ "command": "ls", "description": "a;|b&&c" });
+        let facts = digest(ToolName::Shell, &args, None, std::path::Path::new("/w"));
+        assert_eq!(facts.ask, "ls");
+        assert_eq!(facts.description.as_deref(), Some("a;|b&&c"));
+        let call = shell_call(args);
+        let header = many(&call, &facts, 90, "❯ ");
+        assert_eq!(header.len(), 1, "the header is the command alone");
+        assert_eq!(text(&header[0]), "❯ ls");
+        let named: Vec<&str> = header[0]
+            .spans
+            .iter()
+            .filter(|span| span.style == ask_style())
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(named, vec!["❯ ", "ls"]);
+        let rows = details(&call, &facts, 60, "❯ ");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(painted(&rows), vec!["  — a;|b&&c"]);
+        assert_eq!(rows[0].spans.len(), 1, "the description is one whole span");
+        assert_eq!(rows[0].spans[0].style, dim());
+    }
+
+    /// Without a description the expanded rows are exactly what they were:
+    /// no subtitle row appears and the detail rows start at the gutter.
+    #[test]
+    fn expanded_rows_without_a_description_are_unchanged() {
+        let mut plain = facts("ls", Some("exit 3"), None);
+        plain.details = vec!["of 812L".into()];
+        let plain_rows = details(&call("shell"), &plain, 60, "❯ ");
+        assert_eq!(painted(&plain_rows), vec!["│ of 812L"]);
+        let with = described(plain.clone(), "read label readers");
+        let with_rows = details(&call("shell"), &with, 60, "❯ ");
+        assert_eq!(painted(&with_rows[1..]), painted(&plain_rows));
+        assert!(details(&call("shell"), &facts("x", None, None), 60, "❯ ").is_empty());
+    }
+
+    /// An in-flight call has no outcome and no arrow, but its expanded block
+    /// still paints the description subtitle: details() reads the arguments and
+    /// not the result.
+    #[test]
+    fn an_in_flight_call_still_shows_the_description_subtitle() {
+        let facts = described(facts("cargo test", None, None), "run tests");
+        let rows = details(&call("shell"), &facts, 60, "❯ ");
+        assert_eq!(painted(&rows), vec!["  — run tests"]);
+        let header = many(&call("shell"), &facts, 60, "❯ ");
+        assert_eq!(text(&header[0]), "❯ cargo test");
+        assert!(!text(&header[0]).contains("run tests"));
+    }
+
+    /// The subtitle is cut to the pane's columns with the standard `…`, like a
+    /// detail row, its dash and blank kept whole, and below a tiny floor of
+    /// word columns the row is dropped; no row is ever wider than the pane.
+    #[test]
+    fn the_subtitle_is_truncated_to_the_panes_columns() {
+        let facts = described(
+            facts("ls", Some("exit 3"), None),
+            "find description readers",
+        );
+        let rows = details(&call("shell"), &facts, 12, "❯ ");
+        assert_eq!(painted(&rows), vec!["  — find de…"]);
+        assert!(painted(&rows)[0].starts_with("  — "), "the dash stays");
+        assert_eq!(UnicodeWidthStr::width(painted(&rows)[0].as_str()), 12);
+        assert_eq!(SUBTITLE_FLOOR, 4);
+        for width in 0..8 {
+            assert!(
+                details(&call("shell"), &facts, width, "❯ ").is_empty(),
+                "width {width}: the subtitle is dropped below the floor"
+            );
+        }
+        let rows = details(&call("shell"), &facts, 8, "❯ ");
+        assert_eq!(painted(&rows), vec!["  — fin…"]);
+        let mut with_detail = facts;
+        with_detail.details = vec!["a detail row that is quite long indeed".into()];
+        for width in 0..=80 {
+            for row in details(&call("shell"), &with_detail, width, "❯ ") {
+                let row = text(&row);
+                assert!(
+                    UnicodeWidthStr::width(row.as_str()) <= width,
+                    "width {width}: {row:?} is wider than the pane"
+                );
+            }
         }
     }
 
