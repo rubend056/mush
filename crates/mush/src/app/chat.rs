@@ -1059,9 +1059,10 @@ fn last_row(rows: &[Option<(usize, Stop)>], message: usize, stop: Stop) -> Optio
 /// One past the last row of a chunk that is the reading of the message's own
 /// text. A window the pane's height cut *before* this row is hiding text; one
 /// cut at or after it has all the words on screen, whatever else it left below
-/// (the picture labels, and the blank that closes a message — where the message
-/// painted one: a block the fold hid, and a compact turn whose only rows are its
-/// call lines, paint no blank to close).
+/// (the picture labels, the blank that closes a message or stands between a
+/// call's header block and its payload — where the message painted one: a block
+/// the fold hid, and a compact turn whose only rows are its call lines, paint no
+/// blank to close).
 fn last_text(chunk: &Chunk) -> usize {
     chunk
         .rows
@@ -3615,6 +3616,14 @@ impl Chat {
         // so a click on a payload row names the *assistant* message
         // ([`Self::call_for_result`]).
         let paired = self.call_for_result(on, index, message);
+        // Whether the previous message is another result — or there is no
+        // previous message at all — so a run of results gets one leading blank
+        // before its first payload and none inside itself: the blank rule's
+        // second fact from outside this message ([`render_message`]).
+        let preceded_by_result = index
+            .checked_sub(1)
+            .and_then(|previous| self.transcript(on).get(previous))
+            .map_or(true, |previous| previous.role == "tool");
         // Whether the next message is another result: the blank rule's one
         // fact from outside this message ([`render_message`]).
         let followed_by_result = self
@@ -3634,6 +3643,7 @@ impl Chat {
             &blocks,
             self.call_age(on, index),
             numbers,
+            preceded_by_result,
             followed_by_result,
         );
         debug_assert_eq!(
@@ -5270,9 +5280,12 @@ fn folded_marked(
 /// ([`Chat::call_age`]) — the in-flight row's `… 12s`. `numbers` is the fourth:
 /// the file window this message's payload is, where it is a read's own lines
 /// ([`Chat::payload_numbers`]), so the dump carries the numbers a row can be
-/// cited by. And `followed_by_result` is the one fact the closing blank needs
-/// from *outside* the message: whether another result's payload comes next,
-/// whose blank would sit inside one call block ([`closing_blank`]).
+/// cited by. And `preceded_by_result` and `followed_by_result` are the two
+/// facts the blank rows need from *outside* the message: whether the previous
+/// message is another result — or there is none — so a run of results gets one
+/// leading blank before its first payload, and whether another result's
+/// payload comes next, so the closing blank stays after the run
+/// ([`closing_blank`]).
 ///
 /// A tool call's header is the *same grid* in both views — the header
 /// [`call_grid`] paints, with the arrow's column and the measure's edge
@@ -5281,7 +5294,9 @@ fn folded_marked(
 /// one) and hides the details and the payload, while the unfolded view gives
 /// the ask the rows it needs, then paints the script the call carries ([`call_grid`]
 /// reads it off the call's own arguments) and the result's own detail rows, and
-/// the result message itself paints the payload at the grid's gutter.
+/// the result message itself paints the payload at the grid's gutter — one
+/// blank row between the header block and that payload, the boundary between
+/// the call and what it printed.
 ///
 /// The arguments are the pane's own facts, threaded in one by one — the fold,
 /// the two views, and the cached reading — which is one past clippy's limit and
@@ -5300,6 +5315,7 @@ fn render_message(
     calls: &[CallBlock],
     age: Option<Duration>,
     numbers: Option<Numbering>,
+    preceded_by_result: bool,
     followed_by_result: bool,
 ) -> Rows {
     let start = out.len();
@@ -5515,6 +5531,18 @@ fn render_message(
             // again cost one spawned child two rows ([`spawn_report`]).
             if let Some((kind, head)) = folded_block(message, None) {
                 if !spawn_report(message.text()) {
+                    // In the unfolded view one blank row stands between the
+                    // call's header block (ask, subtitle, details) and the
+                    // result's `│ ` payload: that is the boundary between what
+                    // the call was and what it printed. A failure keeps its own
+                    // `! ` mark and gets no leading blank, and a run of results
+                    // gets its one blank before its first payload only
+                    // ([`preceded_by_result`]).
+                    let failure = message.text().trim_start().starts_with(FAILED);
+                    let paints = fold.shown(kind, message.text()) > 0;
+                    if !compact && !failure && !preceded_by_result && paints {
+                        blank(out, &mut rows);
+                    }
                     let payload = rows.stops.len();
                     folded_marked(
                         out,
@@ -5530,8 +5558,9 @@ fn render_message(
                     // the call it answers is a fact only the caller can walk to
                     // (`Message::tool_call_id`), so the rows say `Payload` and
                     // the caller resolves them ([`Chat::call_for_result`]). The
-                    // picture's label and the closing blank below are the
-                    // *message's* rows and stay nobody's call.
+                    // picture's label, the leading blank above and the closing
+                    // blank below are the *message's* rows and stay nobody's
+                    // call.
                     for call in &mut rows.calls[payload..] {
                         *call = Some(RenderCall::Payload);
                     }
@@ -5539,12 +5568,14 @@ fn render_message(
             }
             image_rows(out, message, width);
             rows.grow(out.len() - start);
-            // A payload closes its block only where the next thing is not
-            // another payload: two results of one turn are one call block, and
-            // the blank between them was the last one the pane spent inside it.
-            // The compact log paints no payload at all, so it paints no blank
-            // here either: a result's one kept row is the failure row, and a
-            // blank under it would sit inside the call's own block.
+            // A run of results closes its block only where the next thing is
+            // not another payload: two results of one turn are one call block,
+            // and their one leading blank came before the first payload
+            // ([`preceded_by_result`]) while a blank between them would sit
+            // inside the block. The compact log paints no payload at all, so it
+            // paints no closing blank here either: a result's one kept row is
+            // the failure row, and a blank under it would sit inside the call's
+            // own block.
             if !compact && !followed_by_result {
                 closing_blank(out, &mut rows, start);
             }
@@ -5564,8 +5595,9 @@ fn render_message(
     rows
 }
 
-/// The blank that separates one message from the next, pushed where a
-/// message's own words end — see the assistant arm's own rule.
+/// The blank that separates one message from the next — or, in the unfolded
+/// view, a call's header block from the result's payload — pushed where a
+/// message's own words end; see the assistant arm's own rule.
 fn blank(out: &mut Vec<Line<'static>>, rows: &mut Rows) {
     out.push(Line::from(""));
     rows.push(None);
@@ -5820,6 +5852,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         lines
@@ -8354,12 +8387,15 @@ mod tests {
     /// The human's item 3: a call and its result are **one block**. Every row
     /// under the header stands at the block's own `│ ` — the wrapped rows of a
     /// long line too, so output that runs on hangs visibly under the row it
-    /// continues — and no blank stands *inside* the block: the header, its
-    /// detail rows and the payload are one turn's own rows, and the blank comes
-    /// after the last of them.
+    /// continues. In the unfolded view one blank now stands *inside* a call,
+    /// between the call's header block (ask, subtitle, detail rows) and the
+    /// result's `│ ` payload block: that is the boundary between the call and
+    /// what it printed. Every payload row after it stands at the block's own
+    /// `│ `, and the closing blank still comes after the last of them.
     ///
-    /// It is the blank the payload used to be pushed away from its header by
-    /// that made a command's output read as a second, unrelated message.
+    /// A failure (`! error: …`) keeps its mark and gets no leading blank, and a
+    /// batch of results gets one blank before the first payload; the compact log
+    /// paints neither the payload nor any blank.
     #[test]
     fn a_result_is_bound_to_the_call_above_it() {
         let mut chat = Chat::bare();
@@ -8386,19 +8422,24 @@ mod tests {
             .iter()
             .position(|row| row.contains('→'))
             .expect("the call's header");
-        let payload: Vec<&String> = rows[header + 1..]
+        assert_eq!(
+            rows[header + 1],
+            "",
+            "one blank stands between the call's header block and its payload: {rows:?}"
+        );
+        let payload: Vec<&String> = rows[header + 2..]
             .iter()
             .take_while(|row| row.starts_with("│ "))
             .collect();
         assert_eq!(
             payload.len(),
             4,
-            "the payload's rows follow the header with nothing between: {rows:?}"
+            "the payload's rows follow the blank: {rows:?}"
         );
         assert_eq!(
             payload[0].as_str(),
             "│ seen",
-            "the payload leads the row under the header: {rows:?}"
+            "the payload's first row holds the block's pipe: {rows:?}"
         );
         let wrapped = payload[1..3].to_vec();
         assert!(
@@ -8419,14 +8460,193 @@ mod tests {
             "the command's end note is the block's own last row: {rows:?}"
         );
         assert_eq!(
-            rows[header + 1 + payload.len()],
+            rows[header + 2 + payload.len()],
             "",
             "the block closes with one blank, after its last payload row: {rows:?}"
         );
         assert!(
-            rows[header + 2 + payload.len()].starts_with('·'),
+            rows[header + 3 + payload.len()].starts_with('·'),
             "and the next message follows that blank: {rows:?}"
         );
+    }
+
+    /// The expanded view's order for a call that carries everything: the
+    /// header, the description's em-dash subtitle, the result's detail rows,
+    /// then one blank, then the `│ ` payload.
+    #[test]
+    fn an_expanded_call_shows_its_subtitle_then_a_blank_before_its_payload() {
+        let mut chat = Chat::bare();
+        chat.set_output(true);
+        chat.push_message(
+            AgentId::ROOT,
+            Message {
+                tool_calls: Some(vec![tool_call(
+                    "c1",
+                    "shell",
+                    r#"{"command":"cat notes.txt","description":"read the notes"}"#,
+                )]),
+                ..Message::assistant("")
+            },
+        );
+        chat.push_message(
+            AgentId::ROOT,
+            Message::tool("c1", "ok\n--- stderr ---\nwarn one\n[exit 0]"),
+        );
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 20));
+        let header = rows
+            .iter()
+            .position(|row| row.contains("❯ cat notes.txt"))
+            .expect("the call's header");
+        assert_eq!(rows[header + 1], "  — read the notes");
+        assert_eq!(rows[header + 2], "│ stderr 1L");
+        assert_eq!(
+            rows[header + 3],
+            "",
+            "one blank stands before the payload: {rows:?}"
+        );
+        assert_eq!(rows[header + 4], "│ ok");
+        assert!(rows[header + 5].starts_with("│ "), "{rows:?}");
+    }
+
+    /// The compact log never shows the description, a blank, or a payload:
+    /// the call remains its one row.
+    #[test]
+    fn the_compact_log_paints_no_description_and_no_blank() {
+        let mut chat = Chat::bare();
+        chat.push_message(
+            AgentId::ROOT,
+            Message {
+                tool_calls: Some(vec![tool_call(
+                    "c1",
+                    "shell",
+                    r#"{"command":"cat notes.txt","description":"read the notes"}"#,
+                )]),
+                ..Message::assistant("")
+            },
+        );
+        chat.push_message(AgentId::ROOT, Message::tool("c1", "ok\n[exit 0]"));
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 10));
+        assert_eq!(rows.len(), 1, "one row per call: {rows:?}");
+        assert!(rows[0].starts_with("❯ cat notes.txt"), "{rows:?}");
+        assert!(!rows[0].contains("read the notes"), "{rows:?}");
+        assert!(!rows.iter().any(|row| row.is_empty()), "{rows:?}");
+    }
+
+    /// A failure keeps its red `! ` mark and gets no leading blank before its
+    /// own row.
+    #[test]
+    fn a_failure_keeps_its_mark_and_gets_no_leading_blank() {
+        let mut chat = Chat::bare();
+        chat.set_output(true);
+        chat.push_message(
+            AgentId::ROOT,
+            Message {
+                tool_calls: Some(vec![tool_call("c1", "shell", r#"{"command":"false"}"#)]),
+                ..Message::assistant("")
+            },
+        );
+        chat.push_message(AgentId::ROOT, Message::tool("c1", "error: refused"));
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 10));
+        let header = rows
+            .iter()
+            .position(|row| row.contains("❯ false"))
+            .expect("the call's header");
+        assert_eq!(
+            rows[header + 1],
+            "! error: refused",
+            "a failure keeps its mark and no leading blank: {rows:?}"
+        );
+    }
+
+    /// A spawn's own report paints no payload row and brings no blank with it.
+    #[test]
+    fn a_spawn_report_brings_no_blank_and_no_payload() {
+        let mut chat = Chat::bare();
+        chat.set_output(true);
+        chat.push_message(
+            AgentId::ROOT,
+            Message {
+                tool_calls: Some(vec![tool_call(
+                    "c1",
+                    "spawn_agent",
+                    r#"{"brief":"fix it"}"#,
+                )]),
+                ..Message::assistant("")
+            },
+        );
+        chat.push_message(
+            AgentId::ROOT,
+            Message::tool(
+                "c1",
+                "spawned agent #185 on mush/185 at 1a2b3c4 · runs until it stops calling tools \
+                 · wait returns its summary",
+            ),
+        );
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 12));
+        let header = rows
+            .iter()
+            .position(|row| row.contains("↳ fix it"))
+            .expect("the call's header");
+        assert!(rows[header + 1].starts_with("│ mush/185"), "{rows:?}");
+        assert!(
+            !rows.iter().any(|row| row.is_empty()),
+            "a spawn report brings no blank: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("spawned agent")),
+            "the report is not painted under the call: {rows:?}"
+        );
+    }
+
+    /// A batch of two calls in one turn: all headers, then one blank, then the
+    /// payloads with no blank between them.
+    #[test]
+    fn a_batch_of_results_gets_one_blank_before_its_first_payload() {
+        let mut chat = Chat::bare();
+        chat.set_output(true);
+        chat.push_message(
+            AgentId::ROOT,
+            Message {
+                tool_calls: Some(vec![
+                    tool_call("c1", "shell", r#"{"command":"echo one"}"#),
+                    tool_call("c2", "shell", r#"{"command":"echo two"}"#),
+                ]),
+                ..Message::assistant("")
+            },
+        );
+        chat.push_message(AgentId::ROOT, Message::tool("c1", "one\n[exit 0]"));
+        chat.push_message(AgentId::ROOT, Message::tool("c2", "two\n[exit 0]"));
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 20));
+        let last_header = rows
+            .iter()
+            .rposition(|row| row.starts_with("❯ "))
+            .expect("the calls' headers");
+        assert_eq!(
+            rows[last_header + 1],
+            "",
+            "one blank before the batch's payloads: {rows:?}"
+        );
+        assert_eq!(rows[last_header + 2], "│ one");
+        assert_eq!(rows[last_header + 3], "│ [exit 0]");
+        assert_eq!(rows[last_header + 4], "│ two");
+        assert_eq!(rows[last_header + 5], "│ [exit 0]");
+        assert_eq!(
+            rows.iter().filter(|row| row.is_empty()).count(),
+            1,
+            "one blank for the batch: {rows:?}"
+        );
+    }
+
+    /// A transcript that starts with a result has no previous message, so no
+    /// leading blank stands before its payload.
+    #[test]
+    fn a_transcript_starting_with_a_result_gets_no_leading_blank() {
+        let mut chat = Chat::bare();
+        chat.set_output(true);
+        chat.push_message(AgentId::ROOT, Message::tool("c1", "line one"));
+        let rows = shown(&pane_rows(&chat, &pane(AgentId::ROOT), 70, 10));
+        assert_eq!(rows[0], "│ line one", "{rows:?}");
+        assert!(!rows.iter().any(|row| row.is_empty()), "{rows:?}");
     }
 
     /// One loop guard writes two lines — the notice it emits as it stops the
@@ -9975,6 +10195,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(
@@ -10039,6 +10260,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         let painted = shown(&rows);
@@ -10080,6 +10302,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         let painted = shown(&rows);
@@ -10120,6 +10343,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(
@@ -10162,6 +10386,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(shown(&rows)[0], "mush › a b c");
@@ -10210,6 +10435,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(
@@ -10275,6 +10501,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         let painted = shown(&rows);
@@ -10308,6 +10535,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(
@@ -10344,6 +10572,7 @@ mod tests {
             &[],
             None,
             None,
+            true,
             false,
         );
         assert_eq!(shown(&rows)[0], format!("you › {source}"));
@@ -10388,6 +10617,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                true,
                 false,
             );
             let painted = shown(&rows);
@@ -11789,8 +12019,9 @@ mod tests {
     /// paints, the paired result's detail rows under it, and the result's
     /// payload at the block's own `│ ` gutter — every block at the fold's own
     /// eight rows, three head and four tail either side of the `…`, the failure
-    /// and the report as they were, and a blank only where a block that said
-    /// words closes.
+    /// and the report as they were. One blank stands inside the call block,
+    /// between the headers (with their details) and the batch's payloads, and
+    /// blanks close the blocks that said words.
     ///
     /// This is the promise that one transcript and one header have two views:
     /// the compact log hides what the folded one shows and moves nothing the
@@ -11826,12 +12057,16 @@ mod tests {
                 grid_row("⧗", "#185 done", 88),
                 grid_row("⧗", "user spoke", 88),
                 grid_row("⇄ #9 stop", "error", 88),
-                // No blank between a call's header and the payload under it —
-                // the block is one thing — and the fold's own shape under each
-                // result: three head rows, the `…` counting the hidden middle,
-                // four tail rows. The read's window is numbered (`1408: `), its
-                // trailer taking the number column's blank, and the command's
-                // last note is one of its tail rows.
+                // One blank stands between the calls' header block (headers,
+                // subtitles and detail rows) and the batch's payload block — the
+                // boundary between the calls and what they printed — and the
+                // payloads of the batch are one run with no blanks between them.
+                // The fold's own shape under each result: three head rows, the
+                // `…` counting the hidden middle, four tail rows. The read's
+                // window is numbered (`1408: `), its trailer taking the number
+                // column's blank, and the command's last note is one of its
+                // tail rows.
+                String::new(),
                 "│ agents:".to_string(),
                 "│ #1 ◐ running on mush/1".to_string(),
                 "│ #2 ✉ ✓ wrote the lexer".to_string(),

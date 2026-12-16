@@ -788,6 +788,7 @@ pub(crate) mod tests {
         };
         let facts = CallFacts {
             ask: ask.to_string(),
+            description: None,
             cwd: None,
             outcome: Some(CallOutcome {
                 text: outcome.to_string(),

@@ -599,7 +599,7 @@ pub(crate) fn host_of(url: &str) -> &str {
 }
 
 /// Tokens every request reserves for the tool schemas. The eleven schemas
-/// serialise to 7,631 bytes — ~7.7 kB, ~2.5 K tokens at the 3 bytes/token
+/// serialise to 7,653 bytes — ~7.7 kB, ~2.6 K tokens at the 3 bytes/token
 /// heuristic — against the bound `prompt`'s `schemas_fit_the_budget_reserve`
 /// test enforces (`SCHEMA_TOKENS * 3` = 9,000 bytes): the reserve rounds up, so
 /// the round number is the reserve and not the measurement, and the schemas have
@@ -631,10 +631,11 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// so the reserve moved rather than the call. One schema has since gone: the
 /// shell's `rg` was the road the model already reached for, and a tool that
 /// only duplicated it was removed. The shell itself is now `shell`, with an
-/// aligned optional `description` label beside `run_in_background` and
-/// `exclusive` — the descriptions stay short, so the payload is close to the
-/// measurement above. The `schemas_fit_the_budget_reserve` test is what makes
-/// growth a decision rather than a silent drift.
+/// aligned optional at-most-4-word `description` decoration beside
+/// `run_in_background` and `exclusive` — the schema's descriptions stay short,
+/// so the payload is close to the measurement above. The
+/// `schemas_fit_the_budget_reserve` test is what makes growth a decision
+/// rather than a silent drift.
 pub const SCHEMA_TOKENS: usize = 3_000;
 
 impl Config {
