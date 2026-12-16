@@ -1009,17 +1009,130 @@ fn unpopulate_submodule(worktree: &Path, path: &str, known: &[String]) -> Result
     }
 }
 
-/// Whether `path` is a checkout git made: a linked worktree carries a `.git`
-/// *file* at its root (the main checkout's `.git` is a directory, and a
-/// directory the file tools recreated in a worktree's place has neither).
+/// The `gitdir: <path>` a `.git` gitfile names, resolved against the
+/// directory holding the file: an absolute path is git's usual writing, and a
+/// relative one is what a hand-made gitfile (and git's own docs) allow. `None`
+/// when the file cannot be read or is not a gitfile at all.
+fn gitfile_gitdir(gitfile: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(gitfile).ok()?;
+    // Git's gitfile is one line, `gitdir: <path>`; a second line is not the
+    // name this reader is after.
+    let rest = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(rest);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        gitfile.parent()?.join(path)
+    })
+}
+
+/// A path written inside a git admin file (`gitdir`, `commondir`), resolved
+/// against the directory holding that file and canonicalized. Canonicalize is
+/// what makes a symlinked checkout path and the real path git wrote name the
+/// same file; a path whose target is gone is `None`.
+fn admin_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    let joined = if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    };
+    std::fs::canonicalize(joined).ok()
+}
+
+/// Whether `path` is the root of its own **linked worktree**: a checkout git
+/// made, not any directory that happens to carry a `.git` file.
 ///
-/// One stat, and the cheapest question that tells a worktree from the plain
-/// path a run in a *gone* directory used to leave behind (finding S1).
-/// [`workspace::Workspace::new`](crate::workspace::Workspace) only knows the
-/// path exists, so this is what keeps a run from being handed a directory git
-/// has never heard of.
+/// A linked worktree's `.git` is a *file* naming its admin directory under the
+/// main repository's `.git/worktrees/<name>`, and that admin directory has two
+/// back-links this predicate checks: its `gitdir` names this checkout's
+/// `.git` file, and its `commondir` resolves to the main repository's git
+/// directory (with the admin dir under that directory's `worktrees/`). A
+/// `.git` file pointing at the main repository, at another worktree, or at a
+/// directory that is gone is **not** a checkout — the audit's hijack was a
+/// `.git` gitfile aimed at the main repo being taken as one, and `commit_all`
+/// then committing the human's own work onto the human's branch (finding F8's
+/// strict form).
+///
+/// The check is pure file reads with no `git` process: it runs on paths the UI
+/// and the commit guard ask on every frame, and a `rev-parse` fork per agent
+/// per frame would cost more than the three small reads this does. The
+/// back-links are git's own record, so a gitfile pointing anywhere else cannot
+/// pass: the main `.git` has no `gitdir` back-link at all, and another
+/// worktree's admin dir points at *its* `.git` rather than this one.
+///
+/// Symlinks are resolved through `canonicalize` on both sides of every
+/// comparison, so a worktree reached through a symlinked path is the same
+/// checkout as the path git wrote down. A subdirectory of a checkout has no
+/// `.git` of its own and is not its own worktree.
 pub fn is_checkout(path: &Path) -> bool {
-    path.join(".git").is_file()
+    let Ok(root) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let gitfile = root.join(".git");
+    // A `.git` *file* is the shape a linked worktree carries; the main
+    // checkout's `.git` is a directory, and a plain path has neither. Symlink
+    // metadata keeps a `.git` link from being read as the file itself.
+    let Ok(meta) = std::fs::symlink_metadata(&gitfile) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Some(admin) = gitfile_gitdir(&gitfile).and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return false;
+    };
+    if !std::fs::metadata(&admin).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    // The admin dir must point back at this checkout's `.git` file: this is
+    // what tells a worktree apart from a `.git` file aimed at the main repo or
+    // at another worktree's admin dir.
+    let Some(back) = std::fs::read_to_string(admin.join("gitdir"))
+        .ok()
+        .and_then(|raw| admin_path(&admin, &raw))
+    else {
+        return false;
+    };
+    let Ok(mine) = std::fs::canonicalize(&gitfile) else {
+        return false;
+    };
+    if back != mine {
+        return false;
+    }
+    // ...and it must be a worktree of the main repository its `commondir`
+    // names: `<commondir>/worktrees/<name>` is the one layout git writes, and
+    // requiring it keeps an arbitrary pair of forged files from passing.
+    let Some(common) = std::fs::read_to_string(admin.join("commondir"))
+        .ok()
+        .and_then(|raw| admin_path(&admin, &raw))
+    else {
+        return false;
+    };
+    if !common.is_dir() {
+        return false;
+    }
+    let worktrees = common.join("worktrees");
+    admin.parent() == Some(worktrees.as_path())
+}
+
+/// Whether the only entry in `dir` is its `.git` file: the one shape a dead
+/// gitfile may be removed out of without destroying anything a human wrote.
+fn only_entry_is_gitfile(dir: &Path) -> bool {
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    match (entries.next(), entries.next()) {
+        (Some(Ok(entry)), None) => entry.file_name() == ".git",
+        _ => false,
+    }
 }
 
 /// Materialize the worktree of agent `id` on `branch`: the one door that makes a
@@ -1061,6 +1174,15 @@ pub fn is_checkout(path: &Path) -> bool {
 /// be said; a checkout that was already there is not asked, because its
 /// population happened when it was born.
 ///
+/// A path that exists and is not a valid checkout is handled before anything is
+/// created: a dead `.git` gitfile that is the directory's only entry is removed
+/// so `worktree add` can put the checkout back (git itself cannot recover from
+/// one — `prune` does nothing and `add` refuses even with `-f`), while a `.git`
+/// file pointing at the main repo or another repository is refused in words and
+/// never deleted, as is any directory holding anything besides the dead file
+/// (finding S1: a ghost plain directory may hold the only copy of a human's
+/// work). Only a path whose lone entry is the dead `.git` file is touched.
+///
 /// The branch is resolved *before* anything is created, so "git still has it"
 /// and "the work is gone" are two answers and not one. When it is gone, the
 /// repository's own state is asked for its sentence first: "not a git
@@ -1081,6 +1203,65 @@ pub fn ensure_worktree(
     if is_checkout(&path) {
         return Ok((path, Vec::new()));
     }
+    // What an existing path that is not a valid checkout may hold decides the
+    // policy before any branch is resolved. A **dead** `.git` gitfile — a
+    // gitfile whose admin dir is gone, which is what `rm -rf .git` of the main
+    // repo leaves behind — is the one thing git cannot recover from itself:
+    // `git worktree prune` is a no-op on it and `git worktree add` refuses
+    // `already exists` even with `-f`. If that file is the directory's *only*
+    // entry, it is removed so the add below can put the checkout back. Every
+    // other shape is preserved and refused in words: a `.git` file pointing at
+    // the main repo or another repo is not a dead worktree (it is a live
+    // pointer somewhere else), and a directory holding anything besides the
+    // dead file may hold the only copy of something a human wrote (finding
+    // S1) — never delete it.
+    let mut dead_sole_gitfile = false;
+    if path.symlink_metadata().is_ok() {
+        let git = path.join(".git");
+        match std::fs::symlink_metadata(&git) {
+            Ok(meta) if meta.is_file() => {
+                let Some(target) = gitfile_gitdir(&git) else {
+                    return Err(format!(
+                        "cannot create a worktree at `{}`: its `.git` file is not a gitfile naming \
+                         a git directory — nothing was deleted; move it by hand",
+                        path.display()
+                    ));
+                };
+                if std::fs::canonicalize(&target).is_ok() {
+                    // The gitdir exists, yet `is_checkout` refused it: the file
+                    // points at the main repo, another repository, or another
+                    // worktree — a live pointer that is not this checkout.
+                    return Err(format!(
+                        "cannot create a worktree at `{}`: its `.git` file points at `{}`, not \
+                         at a worktree of this repository — nothing was deleted; move it by hand",
+                        path.display(),
+                        target.display()
+                    ));
+                }
+                if only_entry_is_gitfile(&path) {
+                    dead_sole_gitfile = true;
+                } else {
+                    return Err(format!(
+                        "cannot create a worktree at `{}`: it holds a `.git` file pointing at \
+                         `{}`, which is gone, beside other files — nothing was deleted; move them \
+                         by hand",
+                        path.display(),
+                        target.display()
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "cannot create a worktree at `{}`: a `.git` that is not a linked worktree's \
+                     gitfile is already there — nothing was deleted; move it by hand",
+                    path.display()
+                ));
+            }
+            // A path with no `.git` is a plain directory (finding S1) and keeps
+            // the old road: the branch check and git's own refusal preserve it.
+            Err(_) => {}
+        }
+    }
     let Some(path_arg) = path.to_str() else {
         return Err(format!(
             "cannot create a worktree at `{}`: the path is not valid UTF-8, and git cannot be given it",
@@ -1092,6 +1273,15 @@ pub fn ensure_worktree(
             Err(why) => why,
             Ok(()) => format!("{branch} is gone — the work cannot be resumed"),
         });
+    }
+    if dead_sole_gitfile {
+        if let Err(error) = std::fs::remove_file(path.join(".git")) {
+            return Err(format!(
+                "cannot create a worktree at `{}`: its dead `.git` file could not be removed \
+                 ({error}) — nothing was deleted",
+                path.display()
+            ));
+        }
     }
     let _ = run(root, &["worktree", "prune"]);
     run_named(root, "worktree add", &["worktree", "add", path_arg, branch])?;
@@ -1816,7 +2006,7 @@ pub enum Commit {
 /// F2). The index is that worktree's own, so a commit here cannot touch the
 /// human's index either.
 pub fn commit_all(dir: &Path, subject: &str) -> Result<Commit, String> {
-    if !is_its_own_worktree(dir) {
+    if !is_checkout(dir) {
         return Err(format!("{} is no longer a worktree", dir.display()));
     }
     let found =
@@ -1851,24 +2041,6 @@ pub fn commit_all(dir: &Path, subject: &str) -> Result<Commit, String> {
         ],
     )?;
     Ok(Commit::Made(run(dir, &["rev-parse", "--short", "HEAD"])?))
-}
-
-/// Whether `dir` is the root of its own working tree — the question [`commit_all`]
-/// has to ask before `git -C` goes looking upward for a repository. A linked
-/// worktree's `.git` is a file, so its presence is the first half; the second is
-/// git's own answer, because a subdirectory of a checkout has a `.git` somewhere
-/// above it and would otherwise commit into that repository (finding F8).
-fn is_its_own_worktree(dir: &Path) -> bool {
-    if !dir.join(".git").exists() {
-        return false;
-    }
-    let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
-        return false;
-    };
-    match (std::fs::canonicalize(dir), std::fs::canonicalize(&top)) {
-        (Ok(dir), Ok(top)) => dir == top,
-        _ => false,
-    }
 }
 
 /// A revision resolved to its commit id, or `None` when it does not exist. The
@@ -2338,6 +2510,184 @@ mod tests {
             "written in a gone workspace\n",
             "and the file a removal would have destroyed is still there"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A linked worktree is its own checkout only when its `.git` gitfile, the
+    /// admin dir's back-link and its commondir all agree: a gitfile aimed at
+    /// the main repo or at another worktree used to count as one, and
+    /// `commit_all` then committed the human's own work onto the human's
+    /// branch (finding F8). Relative gitdirs, symlinked paths and the
+    /// main-repo-removed shape all have one answer here.
+    #[test]
+    fn a_checkout_is_only_its_own_linked_worktree() {
+        let dir = init_repo("strict-checkout");
+        let (one, _branch, _) = worktree_add(&dir, 1, None).unwrap();
+        let (two, _branch2, _) = worktree_add(&dir, 2, None).unwrap();
+        assert!(is_checkout(&one));
+        assert!(is_checkout(&two));
+        assert!(
+            !is_checkout(&dir),
+            "the main checkout's `.git` is a directory, not a linked worktree's gitfile"
+        );
+        let sub = one.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(!is_checkout(&sub), "a subdirectory is not its own worktree");
+
+        // Absolute gitdir is git's usual writing.
+        let absolute = fs::read_to_string(one.join(".git")).unwrap();
+        assert!(absolute.starts_with("gitdir: /"), "{absolute}");
+
+        // A relative gitdir resolves against the directory holding the file.
+        fs::write(one.join(".git"), "gitdir: ../../../.git/worktrees/1\n").unwrap();
+        assert!(is_checkout(&one), "a relative gitdir must resolve");
+
+        // A symlinked worktree path is the same checkout.
+        let link = dir.join("link-one");
+        std::os::unix::fs::symlink(&one, &link).unwrap();
+        assert!(is_checkout(&link), "canonicalize must see through the link");
+        fs::remove_file(&link).unwrap();
+
+        // Pointing at the main repo is not a checkout.
+        let saved = fs::read_to_string(one.join(".git")).unwrap();
+        fs::write(
+            one.join(".git"),
+            format!("gitdir: {}\n", dir.join(".git").display()),
+        )
+        .unwrap();
+        assert!(!is_checkout(&one), "the main repo is not a linked worktree");
+
+        // Pointing at another worktree's admin dir is not this checkout.
+        let other = fs::read_to_string(two.join(".git")).unwrap();
+        fs::write(one.join(".git"), &other).unwrap();
+        assert!(
+            !is_checkout(&one),
+            "another worktree's admin dir is not ours"
+        );
+        fs::write(one.join(".git"), &saved).unwrap();
+        assert!(is_checkout(&one), "the real gitfile still answers");
+
+        // The main `.git` removed: the admin dir is gone and the gitfile is
+        // dangling.
+        fs::remove_dir_all(dir.join(".git")).unwrap();
+        assert!(!is_checkout(&one), "a dangling gitfile is not a checkout");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `commit_all` refuses every shape that is not the worktree's own root:
+    /// a gitfile pointing at the main repo (the audit's hijack), at another
+    /// worktree, or nowhere, and a subdirectory. The human's HEAD and index
+    /// stay untouched in each.
+    #[test]
+    fn a_commit_refuses_a_gitfile_pointing_elsewhere() {
+        let dir = init_repo("commit-hijack");
+        fs::create_dir_all(dir.join(".mush")).unwrap();
+        fs::write(dir.join(".mush/.gitignore"), "*\n").unwrap();
+        fs::write(dir.join("a.txt"), "the human's half-finished edit\n").unwrap();
+        fs::write(dir.join("notes.txt"), "the human's untracked file\n").unwrap();
+        let head = resolve(&dir, "HEAD").unwrap();
+        let before = git(&dir, &["status", "--porcelain"]).unwrap();
+        let (one, _branch, _) = worktree_add(&dir, 1, None).unwrap();
+        let (two, _branch2, _) = worktree_add(&dir, 2, None).unwrap();
+
+        // A `.git` file pointing at the main repo used to count as a checkout.
+        fs::write(
+            one.join(".git"),
+            format!("gitdir: {}\n", dir.join(".git").display()),
+        )
+        .unwrap();
+        let error = commit_all(&one, "mush #1: hijack").unwrap_err();
+        assert!(error.contains("is no longer a worktree"), "{error}");
+
+        // Another worktree's gitfile is not this worktree either.
+        let other = fs::read_to_string(two.join(".git")).unwrap();
+        fs::write(one.join(".git"), &other).unwrap();
+        let error = commit_all(&one, "mush #1: hijack").unwrap_err();
+        assert!(error.contains("is no longer a worktree"), "{error}");
+
+        // A dangling gitfile is the same answer.
+        fs::write(one.join(".git"), "gitdir: /nowhere/.git/worktrees/1\n").unwrap();
+        let error = commit_all(&one, "mush #1: hijack").unwrap_err();
+        assert!(error.contains("is no longer a worktree"), "{error}");
+
+        assert_eq!(resolve(&dir, "HEAD").unwrap(), head);
+        assert_eq!(git(&dir, &["status", "--porcelain"]).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dead `.git` gitfile as the directory's only entry is the one thing the
+    /// door removes: git cannot recover from such a path itself (`prune` is a
+    /// no-op and `add` refuses `already exists`), and with nothing else in the
+    /// directory no human's work can be lost.
+    #[test]
+    fn a_dead_gitfile_that_is_the_only_entry_is_replaced_by_the_checkout() {
+        let dir = init_repo("restore-dead-sole");
+        run(&dir, &["branch", &branch_name(5)]).unwrap();
+        let path = worktree_path(&dir, 5);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), "gitdir: /nowhere/.git/worktrees/5\n").unwrap();
+        assert!(!is_checkout(&path));
+        let (made, _unplaced) = ensure_worktree(&dir, 5, &branch_name(5)).unwrap();
+        assert_eq!(made, path);
+        assert!(is_checkout(&path), "the checkout was put back");
+        assert_eq!(branch(&path).as_deref(), Some(branch_name(5).as_str()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A dead `.git` beside another file is never removed: the other file may
+    /// be the only copy of something a human wrote (finding S1), so the door
+    /// refuses in words and deletes nothing.
+    #[test]
+    fn a_dead_gitfile_beside_another_file_is_refused_and_nothing_is_deleted() {
+        let dir = init_repo("restore-dead-beside");
+        run(&dir, &["branch", &branch_name(6)]).unwrap();
+        let path = worktree_path(&dir, 6);
+        fs::create_dir_all(&path).unwrap();
+        let gitfile = "gitdir: /nowhere/.git/worktrees/6\n";
+        fs::write(path.join(".git"), gitfile).unwrap();
+        fs::write(path.join("phantom.txt"), "only copy\n").unwrap();
+        let error = ensure_worktree(&dir, 6, &branch_name(6)).unwrap_err();
+        assert!(error.contains("nothing was deleted"), "{error}");
+        assert!(error.contains("beside other files"), "{error}");
+        assert_eq!(fs::read_to_string(path.join(".git")).unwrap(), gitfile);
+        assert_eq!(
+            fs::read_to_string(path.join("phantom.txt")).unwrap(),
+            "only copy\n"
+        );
+        assert!(!is_checkout(&path));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A `.git` file pointing at the main repo, or at another worktree, is a
+    /// live pointer somewhere else — not a dead worktree to clean up. The door
+    /// refuses in words and leaves the file exactly as it is, even when it is
+    /// the directory's only entry.
+    #[test]
+    fn a_gitfile_pointing_at_another_repo_is_refused_and_not_deleted() {
+        let dir = init_repo("restore-hijack");
+        run(&dir, &["branch", &branch_name(7)]).unwrap();
+        let path = worktree_path(&dir, 7);
+        fs::create_dir_all(&path).unwrap();
+        let main = format!("gitdir: {}\n", dir.join(".git").display());
+        fs::write(path.join(".git"), &main).unwrap();
+        assert!(!is_checkout(&path));
+        let error = ensure_worktree(&dir, 7, &branch_name(7)).unwrap_err();
+        assert!(
+            error.contains("not at a worktree of this repository"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(path.join(".git")).unwrap(), main);
+
+        let (two, _branch, _) = worktree_add(&dir, 8, None).unwrap();
+        let other = fs::read_to_string(two.join(".git")).unwrap();
+        fs::write(path.join(".git"), &other).unwrap();
+        let error = ensure_worktree(&dir, 7, &branch_name(7)).unwrap_err();
+        assert!(
+            error.contains("not at a worktree of this repository"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(path.join(".git")).unwrap(), other);
+        assert!(!is_checkout(&path));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3936,10 +4286,8 @@ mod tests {
         // The base moves on the way HEAD does under a session: a commit of the
         // human's own, nothing the run ever did.
         fs::write(dir.join("later.txt"), "the human's own work\n").unwrap();
-        assert!(matches!(
-            commit_all(&dir, "the human's own work").unwrap(),
-            Commit::Made(_)
-        ));
+        run(&dir, &["add", "-A"]).unwrap();
+        run(&dir, &["commit", "-qm", "the human's own work"]).unwrap();
         assert_ne!(resolve(&dir, "HEAD").unwrap(), fork, "the base moved on");
 
         assert_eq!(
@@ -4102,10 +4450,8 @@ mod tests {
         // and the child merges the base back in: that merge commit is the one
         // thing the base has no equivalent of.
         fs::write(dir.join("later.txt"), "the human's own work\n").unwrap();
-        assert!(matches!(
-            commit_all(&dir, "the human's own work").unwrap(),
-            Commit::Made(_)
-        ));
+        run(&dir, &["add", "-A"]).unwrap();
+        run(&dir, &["commit", "-qm", "the human's own work"]).unwrap();
         git_in(&child, &["merge", "--no-edit", "--no-ff", "master"]);
         let base = resolve(&dir, "HEAD").unwrap();
 

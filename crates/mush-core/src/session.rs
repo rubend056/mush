@@ -37,6 +37,17 @@ pub const SESSION_READ_CAP: u64 = 256 * 1024 * 1024;
 /// paths, because it is one of the store's own files (see [`STORE_FILES`]).
 pub const LOCK_FILE: &str = "lock";
 
+/// The live-process-group ledger's name, under `.mush/`.
+///
+/// The `mush` crate's job registry keeps it up to date while commands run: one
+/// entry per live process group with the leader's start time, the owner mush's
+/// pid and start time, and the kernel's boot id. It is what lets the next mush
+/// in the same workspace find and kill the process groups a `kill -9` or a
+/// terminal hangup left behind — a job outlives the process that started it
+/// only in the ledger, and the journal's absence is the only reason a crash
+/// used to leak builds and servers (the audit's crash-reap item).
+pub const JOBS_FILE: &str = "jobs.json";
+
 /// The store's own files under `.mush/`, and what a whole-file write to each
 /// costs, in one list beside the paths above.
 ///
@@ -57,6 +68,11 @@ pub const STORE_FILES: &[(&str, &str)] = &[
     (
         SESSION_FILE,
         "this workspace's conversation — replacing it would lose the chat",
+    ),
+    (
+        JOBS_FILE,
+        "the live process-group ledger the next mush reads to stop leftover jobs — replacing it \
+         would hide a running process group from that reap",
     ),
 ];
 
@@ -84,6 +100,11 @@ pub fn mushroom_dir(root: &Path) -> PathBuf {
 
 pub fn session_path(root: &Path) -> PathBuf {
     mushroom_dir(root).join(SESSION_FILE)
+}
+
+/// Where the job journal lives: `<root>/.mush/jobs.json`.
+pub fn jobs_path(root: &Path) -> PathBuf {
+    mushroom_dir(root).join(JOBS_FILE)
 }
 
 /// Create `.mush/` and make it invisible to git.

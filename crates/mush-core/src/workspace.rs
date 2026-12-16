@@ -1007,7 +1007,11 @@ impl Workspace {
     /// because it holds a picture a road has already sniffed and read whole
     /// within the cap. What must not differ is where under-cap bytes land.
     /// `Err` here is "the copy cannot be written": the IO problem the directory
-    /// or the file named.
+    /// or the file named. The store itself is recreated through
+    /// [`session::ensure_mush_dir`] first (its own root, the workspace's
+    /// `.mush/`), so a paste written after the human removed `.mush/` brings
+    /// its ignore line back (finding R18); the `paste/` subdirectory is then
+    /// the only directory this adds.
     ///
     /// The write is also where the directory is *bounded*: every paste road
     /// ends here, so this is the one place a prune has to sit, and the file
@@ -1649,6 +1653,17 @@ impl Workspace {
             }
         }
         if let Some(parent) = entry.parent() {
+            // A write that creates parents under the workspace's own `.mush/`
+            // (a note, a nested paste directory) goes through the store's one
+            // creator, not a bare `create_dir_all`: if the human just removed
+            // the store, the directory comes back with its `*` ignore line so
+            // the written file is not one `git add -A` from the index (finding
+            // R18's store-deletion road, R5′). The store root is this
+            // workspace's root, the same one `ensure_mush_dir` names.
+            if parent.starts_with(session::mushroom_dir(&self.root)) {
+                session::ensure_mush_dir(&self.root)
+                    .map_err(|e| format!("cannot create {}: {e}", session::MUSH_DIR))?;
+            }
             fs::create_dir_all(parent)
                 .map_err(|e| format!("cannot create {}: {e}", self.rel(parent)))?;
         }
@@ -3991,6 +4006,7 @@ mod tests {
             ".mush/session.json",
             ".mush/session.json.bak",
             ".mush/session.json.bak.2",
+            ".mush/jobs.json",
         ] {
             let refused = ws.write_file(name, "replaced\n").unwrap_err();
             assert!(
@@ -4020,6 +4036,45 @@ mod tests {
             "a pasted picture named lock\n"
         );
         let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// The human's `rm -rf .mush` mid-run does not leave the recreated store
+    /// without its ignore line: a write under `.mush/` recreates the store
+    /// through `ensure_mush_dir` (finding R18), and a paste does the same — so
+    /// the reopened conversation or pasted picture is not one `git add -A` from
+    /// the index (R5′).
+    #[test]
+    fn a_write_after_the_store_was_removed_brings_the_ignore_line_back() {
+        let ws = temp_workspace("recreate-store");
+        ws.write_file(".mush/note.txt", "before\n").unwrap();
+        assert_eq!(
+            fs::read_to_string(ws.root().join(".mush/.gitignore")).unwrap(),
+            "*\n"
+        );
+        fs::remove_dir_all(ws.root().join(".mush")).unwrap();
+        assert!(!ws.root().join(".mush").exists());
+
+        // A model write under the store's own root goes through the store's
+        // one creator, not a bare `create_dir_all`.
+        ws.write_file(".mush/note.txt", "after\n").unwrap();
+        assert_eq!(ws.read_file(".mush/note.txt").unwrap(), "after\n");
+        assert_eq!(
+            fs::read_to_string(ws.root().join(".mush/.gitignore")).unwrap(),
+            "*\n",
+            "the note's parent came back with the ignore line"
+        );
+
+        // A clipboard paste after the same deletion: the store and its ignore
+        // line come back with the saved picture.
+        fs::remove_dir_all(ws.root().join(".mush")).unwrap();
+        let image = ws.save_pasted_image(png(4), false).unwrap();
+        assert!(image.path.starts_with(".mush/paste/pasted-"), "{image:?}");
+        assert!(ws.root().join(&image.path).exists());
+        assert_eq!(
+            fs::read_to_string(ws.root().join(".mush/.gitignore")).unwrap(),
+            "*\n",
+            "the paste's store came back with the ignore line"
+        );
     }
 
     /// Every road that touches the filesystem asks what really lies under a

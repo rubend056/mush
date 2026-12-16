@@ -45,6 +45,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use rustix::fs::{flock, FlockOperation};
 
@@ -113,6 +114,23 @@ impl Identity {
             )),
         }
     }
+}
+
+/// The live workspace lock, shared between `main` and the session writer so
+/// the writer can replace it when the store's lock name was lost and the
+/// workspace re-locked: the new [`Guard`] must live for as long as the process
+/// does, not be dropped with the local that acquired it.
+///
+/// `None` inside is the ordinary state for a process that never took a lock (a
+/// test writer); production always holds `Some`. The outer `Option` in the
+/// writer's field distinguishes "no lock to check" from "a lock cell whose
+/// guard may be swapped".
+pub type Shared = Arc<Mutex<Option<Guard>>>;
+
+/// Wrap an acquired guard in the shared cell a [`crate::session_save::Writer`]
+/// can re-fill after it re-takes a lost lock.
+pub fn shared(guard: Guard) -> Shared {
+    Arc::new(Mutex::new(Some(guard)))
 }
 
 /// Take the workspace lock, or say what can be said about the holder.

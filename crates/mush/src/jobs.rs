@@ -45,15 +45,17 @@
 //! records under the registry lock, drops it, and only then touches a handle.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
+use serde::{Deserialize, Serialize};
 
 use mush_core::text::{first_line, truncate};
-use mush_core::workspace::tail_for_model;
+use mush_core::workspace::{atomic_write, tail_for_model, Fresh};
 
 use crate::agent::{AgentEvent, AgentMsg};
 use crate::app::short_age;
@@ -177,6 +179,131 @@ pub(crate) const REFUSAL_COMMAND_COLUMNS: usize = 60;
 /// forwards to that `Display`; every other site spells `{id}` itself.
 pub fn label(id: JobId) -> String {
     id.to_string()
+}
+
+/// One live process group in the workspace's job journal, `.mush/jobs.json`:
+/// what the next mush needs to find and kill it if this one dies raw.
+///
+/// The fields are the identity a kill must prove before it signals anything:
+/// the group leader's pid *is* the group id, its `start` (from
+/// `/proc/<pid>/stat`, field 22) tells a live leader from a pid the kernel
+/// handed to somebody else, and `owner_pid`/`owner_start` name the mush that
+/// started the group so a journal left by a *live* mush is never a kill
+/// target. `boot_id` invalidates every recorded identity across a reboot: start
+/// times are ticks since boot, so a pid recycled on a new boot could otherwise
+/// land on the same pair of numbers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    pub pgid: u32,
+    pub start: u64,
+    pub owner_pid: u32,
+    pub owner_start: u64,
+    pub boot_id: String,
+}
+
+/// The in-process side of `.mush/jobs.json`: the live process groups this
+/// registry is responsible for, written through synchronously as each starts
+/// and stops.
+///
+/// The path is optional on purpose: `Registry::new` and `Registry::bare` in
+/// tests keep no disk at all, and production sets the path from `main`
+/// ([`Registry::set_journal`]). A write that fails is swallowed — a journal is
+/// best-effort bookkeeping, and neither a launch nor a kill may fail because
+/// the store is missing or read-only. In particular nothing here creates
+/// `.mush/`: if the human removed it, the write is skipped, and the session
+/// writer re-syncs the journal after it re-locks and recreates the store (the
+/// store-deletion item, R5′).
+#[derive(Default)]
+struct Journal {
+    state: Mutex<JournalState>,
+}
+
+#[derive(Default)]
+struct JournalState {
+    path: Option<PathBuf>,
+    entries: BTreeMap<u32, JournalEntry>,
+}
+
+impl Journal {
+    fn state(&self) -> MutexGuard<'_, JournalState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Serialize `entries` as a JSON array and replace the file atomically. A
+    /// missing `.mush/` fails the temp-file create and is ignored: the journal
+    /// must never create the directory it lives in.
+    fn write(path: &Path, entries: &[JournalEntry]) {
+        let Ok(bytes) = serde_json::to_vec_pretty(entries) else {
+            return;
+        };
+        let _ = atomic_write(path, &bytes, Fresh::Private);
+    }
+
+    fn write_current(&self, state: &JournalState) {
+        if let Some(path) = state.path.as_deref() {
+            let entries: Vec<JournalEntry> = state.entries.values().cloned().collect();
+            Self::write(path, &entries);
+        }
+    }
+
+    /// Start recording a process group, or refresh the entry for a group a
+    /// foreground hold handed to the job list. Best-effort: a group whose
+    /// leader is already gone, or a platform without `/proc`, simply has no
+    /// entry.
+    fn record(&self, pgid: Option<u32>) {
+        let Some(pgid) = pgid else {
+            return;
+        };
+        let mut state = self.state();
+        if state.path.is_none() {
+            return;
+        }
+        let Some(boot_id) = crate::machine::boot_id() else {
+            return;
+        };
+        let owner_pid = std::process::id();
+        let Some(owner_start) = crate::machine::process_start_time(owner_pid) else {
+            return;
+        };
+        let Some(start) = crate::machine::process_start_time(pgid) else {
+            return;
+        };
+        state.entries.insert(
+            pgid,
+            JournalEntry {
+                pgid,
+                start,
+                owner_pid,
+                owner_start,
+                boot_id,
+            },
+        );
+        self.write_current(&state);
+    }
+
+    /// Forget a process group known dead. A failed kill must not call this
+    /// (the caller checks [`Job::kill_failure`]), so the entry survives for the
+    /// next mush's reap.
+    fn remove(&self, pgid: Option<u32>) {
+        let Some(pgid) = pgid else {
+            return;
+        };
+        let mut state = self.state();
+        if state.entries.remove(&pgid).is_some() {
+            self.write_current(&state);
+        }
+    }
+
+    /// Rewrite the file from the entries currently held in memory: what the
+    /// session writer calls after it recreated `.mush/` and re-took the lock,
+    /// so a journal skipped while the directory was gone comes back with the
+    /// live process groups it still names.
+    fn resync(&self) {
+        let state = self.state();
+        self.write_current(&state);
+    }
 }
 
 /// What a run is parked on: the one `wait` tool.
@@ -544,17 +671,27 @@ struct Live {
     /// Set by anything in mush that wants this job to stop, so the thread can
     /// report *why* it ended instead of blaming the command's exit code.
     stop: Arc<AtomicBool>,
+    /// The live process-group ledger this handle updates when the group starts
+    /// or is known dead; shared with the registry so a kill removes the entry
+    /// without taking the registry lock.
+    journal: Arc<Journal>,
 }
 
 impl Live {
     /// A grip on a command that has just been handed over: nothing has asked it
     /// to stop yet. One constructor, so the two places that take a process group
     /// into the registry build the same handle (refactor R20).
-    fn new(job: Box<dyn Job>) -> Self {
+    fn new(job: Box<dyn Job>, journal: Arc<Journal>) -> Self {
         Self {
             job: Arc::new(Mutex::new(job)),
             stop: Arc::new(AtomicBool::new(false)),
+            journal,
         }
+    }
+
+    /// The process group this command leads, where the machine gave it one.
+    fn process_group(&self) -> Option<u32> {
+        self.job.lock().ok().and_then(|job| job.process_group())
     }
 
     /// Stop it and everything it started, now. Killing is idempotent, and this
@@ -569,8 +706,20 @@ impl Live {
     /// not ten milliseconds later.
     fn kill(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut job) = self.job.lock() {
-            job.kill();
+        let Ok(mut job) = self.job.lock() else {
+            return;
+        };
+        let pgid = job.process_group();
+        job.kill();
+        // A kill that finished (the group signalled and the leader reaped)
+        // removes the journal entry synchronously; one that failed keeps it so
+        // the next mush's reap still kills the group (finding E6's failure
+        // sentence is the signal that the group may be standing). The job
+        // handle lock is dropped before the journal's disk write.
+        let dead = job.kill_failure().is_none();
+        drop(job);
+        if dead {
+            self.journal.remove(pgid);
         }
     }
 
@@ -725,8 +874,24 @@ impl Drop for Foreground {
     /// (`handed_over`) is not this road: the job list is what ends that command
     /// now, and killing it here would kill the job the detach just started.
     fn drop(&mut self) {
-        if !self.handed_over && matches!(self.live.poll(), Ok(None)) {
-            self.live.kill();
+        // A hold released without a handover is a command that ended (or a
+        // panic on the way out, killed here): its journal entry goes only when
+        // the group is known dead, so a kill that could not finish its group
+        // leaves the entry for the next mush's reap.
+        let mut settled = false;
+        if !self.handed_over {
+            match self.live.poll() {
+                Ok(None) => {
+                    self.live.kill();
+                    settled = true;
+                }
+                Ok(Some(_)) => settled = true,
+                Err(_) => {}
+            }
+        }
+        let unfinished = matches!(self.left, Some(GroupEnding::Unfinished(_)));
+        if !self.handed_over && settled && !unfinished && self.live.kill_failure().is_none() {
+            self.live.journal.remove(self.live.process_group());
         }
         self.registry.forget_foreground(self.owner);
     }
@@ -1003,10 +1168,17 @@ impl Source {
     /// registry lock is taken: an entry freed on the way in would leave a window
     /// in which the command is in neither map, and a `kill_all` there would
     /// miss the very process group it exists to kill (finding S4).
-    fn into_live(self) -> (Live, Option<Foreground>) {
+    fn into_live(self, journal: Arc<Journal>) -> (Live, Option<Foreground>, Option<u32>) {
         match self {
-            Source::Started(job) => (Live::new(job), None),
-            Source::Held(held) => (held.live.clone(), Some(held)),
+            Source::Started(job) => {
+                // The new job's group is read before it is wrapped, so launch
+                // never has to lock a handle a foreground test may be holding.
+                let pgid = job.process_group();
+                (Live::new(job, journal), None, pgid)
+            }
+            // The hold already journaled this group; the handover keeps the
+            // same entry (its `Drop` is marked handed-over and clears nothing).
+            Source::Held(held) => (held.live.clone(), Some(held), None),
         }
     }
 }
@@ -1019,6 +1191,10 @@ pub struct Registry {
     /// is what a launch draws from, so a job and an agent can no longer be
     /// handed the same number by one counter.
     ids: Ids,
+    /// The live process-group ledger shared with each [`Live`] handle, so a
+    /// kill removes its entry without the registry lock. No disk until
+    /// [`Registry::set_journal`].
+    journal: Arc<Journal>,
     inner: Mutex<Inner>,
 }
 
@@ -1044,11 +1220,28 @@ struct Inner {
 }
 
 impl Registry {
+    /// Start the registry's journal at `path` (production's
+    /// `<root>/.mush/jobs.json`). Until this is called no disk is touched — the
+    /// shape every test registry keeps.
+    pub fn set_journal(&self, path: PathBuf) {
+        let mut state = self.journal.state();
+        state.path = Some(path);
+        self.journal.write_current(&state);
+    }
+
+    /// Rewrite `.mush/jobs.json` from the live groups this registry holds:
+    /// called after a lost store was recreated and the workspace lock retaken
+    /// (the store-deletion item, R5′).
+    pub fn resync_journal(&self) {
+        self.journal.resync();
+    }
+
     pub fn new(clock: Arc<dyn Clock>, events: Arc<dyn Events>, ids: Ids) -> Arc<Self> {
         Arc::new(Self {
             clock,
             events,
             ids,
+            journal: Arc::new(Journal::default()),
             inner: Mutex::new(Inner::default()),
         })
     }
@@ -1125,8 +1318,15 @@ impl Registry {
     /// instead would report a command that ran for most of `CMD_DETACH_AFTER`
     /// as new (finding E9).
     pub fn hold(self: &Arc<Self>, owner: u64, job: Box<dyn Job>) -> Foreground {
-        let live = Live::new(job);
+        // Read the group before the job is wrapped in the shared handle: the
+        // hold is the registry's first touch of it, and no lock is needed to
+        // ask the job it just received.
+        let pgid = job.process_group();
+        let live = Live::new(job, Arc::clone(&self.journal));
         self.inner().foregrounds.insert(owner, live.clone());
+        // The command is now in the registry's reach, so its process group is
+        // journaled at once: a crash before the call returns must not hide it.
+        self.journal.record(pgid);
         Foreground {
             registry: Arc::clone(self),
             owner,
@@ -1272,7 +1472,7 @@ impl Registry {
             mailbox,
             source,
         } = launch;
-        let (live, held) = source.into_live();
+        let (live, held, pgid) = source.into_live(Arc::clone(&self.journal));
         // The instant the job's age is measured from, one value for the record
         // and the watch thread both: a command that was *held* as a tool call
         // has been running since the hold — `Foreground::started`, stamped at
@@ -1370,6 +1570,13 @@ impl Registry {
         // handover is marked first, so the `Drop` above does not read "still
         // running" as the panic road and kill the job the command just became
         // (finding E4).
+        //
+        // A newly started job is journaled for the job list (`run_in_background`
+        // or the handover both arrive here); a handed-over hold already has the
+        // entry its hold made, keyed by the same pgid.
+        if let Some(pgid) = pgid {
+            self.journal.record(Some(pgid));
+        }
         if let Some(mut held) = held {
             held.handed_over = true;
             drop(held);
@@ -1671,7 +1878,10 @@ impl Registry {
 
     /// A job has ended: keep the line its owner reads and the window it kept,
     /// release the machine if it was the holder, and forget the oldest ended job
-    /// if there are too many.
+    /// if there are too many. `settled_pgid` is the process group whose journal
+    /// entry is known dead and must be removed synchronously — the caller (the
+    /// watch thread) is the one hand that knows whether the group ended or a
+    /// kill failed to end it.
     ///
     /// The line is the **listing's** reading ([`JobOutcome::listing`]): the
     /// record is what `status` and `control`'s stop answer print, and both are
@@ -1682,35 +1892,38 @@ impl Registry {
     /// the only thing that ends its record — the one caller, so there is no "no
     /// such job" to report and no line to invent for one. The line is built
     /// before this, by the thread that watched the job end.
-    fn finish(&self, id: JobId, line: String, tail: String) {
-        let mut inner = self.inner();
-        // `watch` is the only caller, and only a record that has already ended
-        // is ever forgotten — here, just below.
-        if let Some(record) = inner.jobs.get_mut(&id) {
-            record.state = State::Ended { line, tail };
-        }
-        if matches!(&inner.holder, Some((_, _, Some(job))) if *job == id) {
-            inner.holder = None;
-        }
-        while inner
-            .jobs
-            .values()
-            .filter(|record| !record.running())
-            .count()
-            > JOB_HISTORY
+    fn finish(&self, id: JobId, line: String, tail: String, settled_pgid: Option<u32>) {
         {
-            let oldest = inner
+            let mut inner = self.inner();
+            // `watch` is the only caller, and only a record that has already ended
+            // is ever forgotten — here, just below.
+            if let Some(record) = inner.jobs.get_mut(&id) {
+                record.state = State::Ended { line, tail };
+            }
+            if matches!(&inner.holder, Some((_, _, Some(job))) if *job == id) {
+                inner.holder = None;
+            }
+            while inner
                 .jobs
                 .values()
-                .find(|record| !record.running())
-                .map(|record| record.id);
-            match oldest {
-                Some(oldest) => {
-                    inner.jobs.remove(&oldest);
+                .filter(|record| !record.running())
+                .count()
+                > JOB_HISTORY
+            {
+                let oldest = inner
+                    .jobs
+                    .values()
+                    .find(|record| !record.running())
+                    .map(|record| record.id);
+                match oldest {
+                    Some(oldest) => {
+                        inner.jobs.remove(&oldest);
+                    }
+                    None => break,
                 }
-                None => break,
             }
         }
+        self.journal.remove(settled_pgid);
     }
 }
 
@@ -1869,7 +2082,18 @@ fn watch(
     let age = registry.clock.now().saturating_duration_since(started);
     let line = outcome.line(id, &command, age, &tail, &group);
     let headline = outcome.listing(id, &command, age, &tail, &group);
-    registry.finish(id, headline.clone(), tail);
+    // The group is known dead when the command ended by itself and its group
+    // ended cleanly (or was empty), or when a kill finished without a failure
+    // sentence; `finish` removes the journal entry synchronously on that
+    // answer. An unfinished group keeps the entry so the next mush's reap still
+    // kills it.
+    let settled_pgid =
+        if !matches!(group, GroupEnding::Unfinished(_)) && live.kill_failure().is_none() {
+            live.process_group()
+        } else {
+            None
+        };
+    registry.finish(id, headline.clone(), tail, settled_pgid);
     registry.events.emit(
         AgentId(owner),
         AgentEvent::JobDone {
@@ -1885,6 +2109,105 @@ fn watch(
         line,
         news: outcome.is_news(),
     });
+}
+
+/// The journal a previous mush left behind: `.mush/jobs.json` read at startup,
+/// after the workspace lock is taken and before any actor or paint runs.
+///
+/// Every recorded process group is killed **only** if it still provably is the
+/// one that was recorded: the leader pid's `/proc/<pid>/stat` start time must
+/// equal the recorded `start` (field 22, index 19 after the last `)` of
+/// `comm`), or — when the leader is already gone, the reaped-leader case —
+/// [`crate::machine::group_members`] must still list members in that group. A
+/// leader whose start time differs is a pid the kernel recycled to somebody
+/// else's process and is left alone; a different `boot_id` invalidates every
+/// recorded identity across a reboot, and a journal whose owner mush (pid plus
+/// start time) is still alive is never a kill target. A group whose kill failed
+/// is kept in the rewritten journal for the next start; everything else is
+/// cleared.
+///
+/// Processes that left their group (`setsid`, `setpgid`) are outside the
+/// group identity and outside this reach — an accepted limit, the same one
+/// [`Job::kill`] names.
+///
+/// Returns the one startup notice line when groups were stopped, and `None`
+/// when there was nothing to do (or on a platform without `/proc`, where the
+/// reap is skipped gracefully).
+pub fn reap_leftovers(root: &Path) -> Option<String> {
+    #[cfg(not(unix))]
+    {
+        // No `/proc` and no process groups: nothing can be proved or signalled
+        // here, so the journal is left for a platform that can (accepted).
+        let _ = root;
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let path = mush_core::session::jobs_path(root);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return None;
+        };
+        let entries: Vec<JournalEntry> = serde_json::from_str(&text).unwrap_or_default();
+        if entries.is_empty() {
+            return None;
+        }
+        // Without the boot id there is no identity a kill could rest on
+        // (`/proc` is missing), so the whole reap is skipped rather than
+        // guessed at.
+        let boot_id = crate::machine::boot_id()?;
+        let mut stopped = 0usize;
+        let mut keep = Vec::new();
+        for entry in entries {
+            // A reboot invalidates every recorded start time: these ticks are
+            // since the new boot, not the old one.
+            if entry.boot_id != boot_id {
+                continue;
+            }
+            // The mush that wrote the journal is still running (same pid and
+            // same start time): its groups are its own to manage.
+            if entry.owner_pid != std::process::id()
+                && crate::machine::process_start_time(entry.owner_pid) == Some(entry.owner_start)
+            {
+                continue;
+            }
+            match crate::machine::process_start_time(entry.pgid) {
+                Some(start) if start == entry.start => {
+                    match crate::machine::kill_group(entry.pgid) {
+                        Ok(()) => stopped += 1,
+                        // Gone between the read and the signal: nothing was
+                        // stopped, nothing to retry.
+                        Err(rustix::io::Errno::SRCH) => {}
+                        Err(_) => keep.push(entry),
+                    }
+                }
+                // The pid was recycled by another process: never signal it.
+                Some(_) => {}
+                None => {
+                    // The leader is gone; members it left in the group are
+                    // still the recorded group's work, and `kill_process_group`
+                    // reaches them by the group id.
+                    if !crate::machine::group_members(entry.pgid).is_empty() {
+                        match crate::machine::kill_group(entry.pgid) {
+                            Ok(()) => stopped += 1,
+                            Err(rustix::io::Errno::SRCH) => {}
+                            Err(_) => keep.push(entry),
+                        }
+                    }
+                }
+            }
+        }
+        // Clear what was reaped; entries whose kill failed stay for the next
+        // start to try again.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&keep) {
+            let _ = atomic_write(&path, &bytes, Fresh::Private);
+        }
+        (stopped > 0).then(|| {
+            format!(
+                "stopped {stopped} leftover process group{} from a previous mush",
+                if stopped == 1 { "" } else { "s" }
+            )
+        })
+    }
 }
 
 /// Render the two streams of a command into one window of at most `cap` bytes:
@@ -3731,5 +4054,422 @@ mod tests {
         assert_eq!(registry.owner_of(id), Some(1));
         assert_eq!(registry.owner_of(JobId(99)), None);
         registry.kill_all();
+    }
+
+    // ---- The job journal and its startup reap (R4′) ----
+
+    /// The journal as the file holds it: what the next mush's reap reads, and
+    /// an empty list when the file does not exist.
+    fn journal_entries(root: &Path) -> Vec<JournalEntry> {
+        match std::fs::read_to_string(mush_core::session::jobs_path(root)) {
+            Ok(text) => serde_json::from_str(&text).expect("the journal is a JSON array"),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Write a journal by hand, the shape a crashed previous mush leaves.
+    fn write_journal(root: &Path, entries: &[JournalEntry]) {
+        std::fs::write(
+            mush_core::session::jobs_path(root),
+            serde_json::to_vec_pretty(entries).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// Bounded wait for the kernel to finish a fact (`SIGKILL` is delivered at
+    /// once; the process still has to die and be reaped). A runaway guard, not
+    /// a schedule — the same `JOB_WAIT` every subprocess test here uses.
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + JOB_WAIT;
+        while !done() {
+            assert!(Instant::now() < deadline, "{what} is still there");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A real process leading its own group, as a previous mush's command was
+    /// left: the test holds the child so it can reap and clean it up.
+    #[cfg(unix)]
+    fn own_group_sleep() -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        std::process::Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .expect("a sacrificial group leader starts")
+    }
+
+    /// An owner pid that is certainly dead: a process that has exited and been
+    /// reaped. Used as the journal's owner so the reap does not mistake the
+    /// test process for a live mush.
+    #[cfg(unix)]
+    fn dead_owner_pid() -> u32 {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("true starts");
+        let pid = child.id();
+        let _ = child.wait();
+        pid
+    }
+
+    /// A process group is written to `.mush/jobs.json` the moment the registry
+    /// holds it — the leader's pid and start time, the owner mush's pid and
+    /// start time, and the boot id are the identity a later kill proves — and
+    /// the entry is gone synchronously the moment a kill settles it. A crash
+    /// after the hold leaves the next mush a group to kill; a clean stop leaves
+    /// nothing.
+    #[test]
+    fn a_held_process_group_is_journaled_until_it_is_killed() {
+        use crate::clock::System;
+        use crate::machine::{boot_id, group_members, process_start_time, Shell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(System);
+        let registry = Registry::new(clock, Recorder::new(), Ids::default());
+        registry.set_journal(mush_core::session::jobs_path(root));
+
+        let job = Shell
+            .spawn(&ShellCommand {
+                command: "sleep 60",
+                root,
+            })
+            .expect("the real shell starts");
+        let held = registry.hold(7, job);
+        let pgid = held.live.process_group().expect("the shell leads a group");
+        let start = process_start_time(pgid).expect("/proc knows the live leader");
+        let entries = journal_entries(root);
+        assert_eq!(entries.len(), 1, "the hold records the group at once");
+        let entry = &entries[0];
+        assert_eq!(entry.pgid, pgid, "the leader's pid is the group id");
+        assert_eq!(
+            entry.start, start,
+            "the start time is the identity a recycled pid cannot forge"
+        );
+        assert_eq!(entry.owner_pid, std::process::id());
+        assert_eq!(
+            entry.owner_start,
+            process_start_time(std::process::id()).unwrap(),
+            "the owner mush is named by pid and start time"
+        );
+        assert_eq!(Some(entry.boot_id.clone()), boot_id());
+
+        registry.kill_owned(7);
+        assert!(
+            journal_entries(root).is_empty(),
+            "a kill removes the journal entry synchronously, before any poll"
+        );
+        wait_for("the killed held group", || group_members(pgid).is_empty());
+        drop(held);
+    }
+
+    /// Both roads into the job list are journaled: a command started as a job
+    /// is recorded at launch and cleared when it ends by itself, and a
+    /// foreground hold handed over at the auto-detach deadline keeps the one
+    /// entry the hold already made (keyed by pgid) until the job is stopped.
+    #[test]
+    fn a_started_job_and_a_held_handover_are_journaled_until_they_end() {
+        use crate::clock::System;
+        use crate::machine::{group_members, Shell};
+        use crossbeam_channel::unbounded;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(System);
+        let registry = Registry::new(clock, Recorder::new(), Ids::default());
+        registry.set_journal(mush_core::session::jobs_path(root));
+
+        // A command that ends by itself: its journal entry is removed when the
+        // watcher finishes it.
+        let job = Shell
+            .spawn(&ShellCommand {
+                command: "exit 0",
+                root,
+            })
+            .expect("the real shell starts");
+        let (tx, mailbox) = unbounded();
+        registry
+            .launch(Launch::started(7, "exit 0".into(), false, tx, job))
+            .expect("the job is admitted");
+        let _ = mailbox
+            .recv_timeout(JOB_WAIT)
+            .expect("the completion arrives");
+        assert!(
+            journal_entries(root).is_empty(),
+            "a command that ended by itself leaves no journal entry"
+        );
+
+        // A command started as a job: recorded at launch, dropped when stopped.
+        let job = Shell
+            .spawn(&ShellCommand {
+                command: "sleep 60",
+                root,
+            })
+            .expect("the real shell starts");
+        let (tx, mailbox) = unbounded();
+        registry
+            .launch(Launch::started(8, "sleep 60".into(), false, tx, job))
+            .expect("the job is admitted");
+        let entries = journal_entries(root);
+        assert_eq!(entries.len(), 1, "a started job is journaled at launch");
+        let projected = entries[0].pgid;
+        registry.kill_owned(8);
+        assert!(
+            journal_entries(root).is_empty(),
+            "stopping the job clears its journal entry"
+        );
+        wait_for("the stopped started job's group", || {
+            group_members(projected).is_empty()
+        });
+        let _ = mailbox.recv_timeout(JOB_WAIT);
+
+        // A foreground hold handed to the job list: one entry before, one
+        // after (the same pgid refreshed, not a second record), gone on stop.
+        let job = Shell
+            .spawn(&ShellCommand {
+                command: "sleep 60",
+                root,
+            })
+            .expect("the real shell starts");
+        let held = registry.hold(9, job);
+        let pgid = held.live.process_group().expect("the shell leads a group");
+        assert_eq!(journal_entries(root).len(), 1, "the hold journals at once");
+        let (tx, mailbox) = unbounded();
+        registry
+            .launch(Launch::held("sleep 60".into(), false, tx, held))
+            .expect("the job is admitted");
+        let entries = journal_entries(root);
+        assert_eq!(entries.len(), 1, "the handover refreshes one entry");
+        assert_eq!(entries[0].pgid, pgid);
+        registry.kill_owned(9);
+        assert!(
+            journal_entries(root).is_empty(),
+            "stopping the handed-over job clears its entry"
+        );
+        wait_for("the stopped handed-over job's group", || {
+            group_members(pgid).is_empty()
+        });
+        let _ = mailbox.recv_timeout(JOB_WAIT);
+    }
+
+    /// The startup reap kills a group whose recorded leader is still the same
+    /// process (pid and start time match) and whose owner mush is dead, says so
+    /// in one notice, and clears the journal. R4′.
+    #[cfg(unix)]
+    #[test]
+    fn reap_leftovers_kills_a_recorded_group_from_a_dead_mush() {
+        use crate::machine::{boot_id, group_members, process_start_time};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        let mut leader = own_group_sleep();
+        let pgid = leader.id();
+        let start = process_start_time(pgid).expect("the leader is live");
+        write_journal(
+            root,
+            &[JournalEntry {
+                pgid,
+                start,
+                owner_pid: dead_owner_pid(),
+                owner_start: 0,
+                boot_id: boot_id().expect("the kernel has a boot id"),
+            }],
+        );
+
+        assert_eq!(
+            reap_leftovers(root).as_deref(),
+            Some("stopped 1 leftover process group from a previous mush")
+        );
+        let _ = leader.wait().expect("the leftover leader is killed");
+        wait_for("the reaped group", || group_members(pgid).is_empty());
+        assert!(
+            journal_entries(root).is_empty(),
+            "what was reaped is cleared from the journal"
+        );
+    }
+
+    /// The two identities the reap must never signal: a pid the kernel handed
+    /// to a different process (its start time differs) and any entry written on
+    /// another boot (`boot_id` differs — start ticks mean nothing after a
+    /// reboot). Both are dropped without a signal, the notice is `None`, and the
+    /// two sacrificial groups stay alive. R4′.
+    #[cfg(unix)]
+    #[test]
+    fn reap_leftovers_never_kills_a_recycled_pid_or_one_from_another_boot() {
+        use crate::machine::{boot_id, kill_group, process_start_time};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        let mut recycled = own_group_sleep();
+        let recycled_pgid = recycled.id();
+        let recycled_start = process_start_time(recycled_pgid).unwrap();
+        let mut old_boot = own_group_sleep();
+        let old_pgid = old_boot.id();
+        let old_start = process_start_time(old_pgid).unwrap();
+        write_journal(
+            root,
+            &[
+                // Same pid, different start time: the recorded pid now names
+                // somebody else's process.
+                JournalEntry {
+                    pgid: recycled_pgid,
+                    start: recycled_start + 1,
+                    owner_pid: dead_owner_pid(),
+                    owner_start: 0,
+                    boot_id: boot_id().expect("the kernel has a boot id"),
+                },
+                // Same pid and start time, but recorded before a reboot: the
+                // ticks are from the previous boot and prove nothing now.
+                JournalEntry {
+                    pgid: old_pgid,
+                    start: old_start,
+                    owner_pid: dead_owner_pid(),
+                    owner_start: 0,
+                    boot_id: "a-previous-boot".to_string(),
+                },
+            ],
+        );
+
+        assert_eq!(
+            reap_leftovers(root),
+            None,
+            "nothing was provable, so nothing was killed"
+        );
+        assert!(
+            process_start_time(recycled_pgid).is_some(),
+            "a recycled pid is never signalled"
+        );
+        assert!(
+            process_start_time(old_pgid).is_some(),
+            "a previous boot's entry is never signalled"
+        );
+        assert!(
+            journal_entries(root).is_empty(),
+            "entries that proved nothing are dropped, not retried forever"
+        );
+        let _ = kill_group(recycled_pgid);
+        let _ = kill_group(old_pgid);
+        let _ = recycled.wait();
+        let _ = old_boot.wait();
+    }
+
+    /// The leader may be gone while the group it made still runs (`cmd &` and
+    /// the shell exits): with the leader reaped, `/proc/<pgid>/stat` is absent,
+    /// but group members are proof the id is still that group's own — the
+    /// recorded leader start time is kept on the entry and the reap kills the
+    /// survivors. R4′.
+    #[cfg(unix)]
+    #[test]
+    fn reap_leftovers_kills_the_group_a_reaped_leader_left_behind() {
+        use crate::machine::{boot_id, group_members, process_start_time};
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        let mut leader = Command::new("sh")
+            .arg("-c")
+            .arg("sleep 60 & echo $! > member.pid; exit 0")
+            .current_dir(root)
+            .process_group(0)
+            .spawn()
+            .expect("the leader shell starts");
+        let pgid = leader.id();
+        let start = process_start_time(pgid).expect("the leader is live before it exits");
+        assert!(leader.wait().unwrap().success());
+        let member: u32 = std::fs::read_to_string(root.join("member.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            process_start_time(pgid).is_none(),
+            "the leader was reaped before the reap runs"
+        );
+        wait_for("the reaped leader's member", || {
+            group_members(pgid).contains(&member)
+        });
+        write_journal(
+            root,
+            &[JournalEntry {
+                pgid,
+                start,
+                owner_pid: dead_owner_pid(),
+                owner_start: 0,
+                boot_id: boot_id().expect("the kernel has a boot id"),
+            }],
+        );
+
+        assert_eq!(
+            reap_leftovers(root).as_deref(),
+            Some("stopped 1 leftover process group from a previous mush")
+        );
+        wait_for("the reaped group's members", || {
+            group_members(pgid).is_empty()
+        });
+        assert!(journal_entries(root).is_empty());
+    }
+
+    /// The journal never creates `.mush/` and a launch never fails because the
+    /// store is missing (the human's `rm -rf .mush`): the live entry stays in
+    /// memory, and `resync_journal` writes it once the store is back — the
+    /// session writer's re-lock road calls exactly that. A kill still clears it
+    /// synchronously. R4′, R5′.
+    #[test]
+    fn a_journal_with_no_store_keeps_entries_in_memory_and_resyncs_after_recreation() {
+        use crate::clock::System;
+        use crate::machine::{group_members, Shell};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let clock: Arc<dyn crate::clock::Clock> = Arc::new(System);
+        let registry = Registry::new(clock, Recorder::new(), Ids::default());
+        registry.set_journal(mush_core::session::jobs_path(root));
+        assert!(
+            !root.join(".mush").exists(),
+            "setting the journal creates no store"
+        );
+
+        let job = Shell
+            .spawn(&ShellCommand {
+                command: "sleep 60",
+                root,
+            })
+            .expect("the real shell starts");
+        let held = registry.hold(7, job);
+        let pgid = held.live.process_group().expect("the shell leads a group");
+        assert!(
+            !root.join(".mush").exists(),
+            "a hold never creates the store it could not write"
+        );
+        assert!(
+            reap_leftovers(root).is_none(),
+            "no journal, nothing to reap"
+        );
+
+        mush_core::session::ensure_mush_dir(root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(".mush/.gitignore")).unwrap(),
+            "*\n",
+            "the store comes back through ensure_mush_dir, ignore line and all"
+        );
+        registry.resync_journal();
+        let entries = journal_entries(root);
+        assert_eq!(entries.len(), 1, "the in-memory entry is written on resync");
+        assert_eq!(entries[0].pgid, pgid);
+
+        drop(held);
+        assert!(
+            journal_entries(root).is_empty(),
+            "dropping the hold kills the group and clears the entry"
+        );
+        wait_for("the dropped hold's group", || {
+            group_members(pgid).is_empty()
+        });
     }
 }

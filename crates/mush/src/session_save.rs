@@ -106,6 +106,15 @@ pub trait SessionSave: Send + Sync {
     /// workspace mush cannot write to look saved. `None` when nothing failed.
     fn take_error(&self) -> Option<String>;
 
+    /// A one-line notice the writer owes the human that is not a failure: the
+    /// store was recreated and its lock retaken, or another mush now owns the
+    /// workspace and this one stopped saving. Deduped by the writer — each
+    /// event is said once, never once per retry — and `None` when there is
+    /// nothing to say.
+    fn take_notice(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the store is still this mush's, asked before a store write that
     /// does not go through the worker.
     ///
@@ -164,7 +173,18 @@ struct Inner {
     /// it whether the name still leads to the inode that was locked, and writes
     /// nothing when it does not. `None` for a writer built without a lock (a
     /// test, or a road that never took one).
-    lock: Option<lock::Identity>,
+    lock: Option<lock::Shared>,
+    /// A one-line notice owed to the UI: the store was recreated and the lock
+    /// retaken, or another mush now owns the workspace (said once).
+    notice: Mutex<Option<String>>,
+    /// Set once another mush is found holding the recreated store's lock: from
+    /// then on no save is attempted and no second notice is raised, so a
+    /// 60-second save tick cannot become a retry loop of failure notices.
+    blocked: AtomicBool,
+    /// Rewrites the job journal from the live registry after this writer
+    /// re-took a lost lock (the store may have been recreated under it); `None`
+    /// for a writer built in a test or without the registry.
+    resync_journal: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pending: Mutex<Pending>,
     /// How many writes have been attempted. Only a test reads it — a burst's
     /// cost is otherwise invisible from outside the writer.
@@ -196,11 +216,68 @@ impl Inner {
     /// spelling for the two writers that need it — the worker before every save
     /// it makes, and [`SessionSave::store_is_mine`] for a write that does not go
     /// through the worker — so the two gates cannot disagree.
+    ///
+    /// The identity is read from the *current* shared guard, not a copy taken
+    /// at startup: after the store was recreated and the lock retaken (the
+    /// store-deletion item, R5′), the current guard is the new lock.
     fn store_is_mine(&self) -> Result<(), String> {
-        match &self.lock {
-            Some(identity) => identity.still_mine(),
-            None => Ok(()),
+        if self.blocked.load(Ordering::SeqCst) {
+            return Err("another mush now owns this workspace — not saving".to_string());
         }
+        match &self.lock {
+            None => Ok(()),
+            Some(shared) => {
+                let cell = shared
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match cell.as_ref() {
+                    Some(guard) => guard.identity().still_mine(),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    /// Leave a one-line notice for the UI's next tick; the last one wins and a
+    /// blocked writer never raises a second.
+    fn say(&self, notice: &str) {
+        *self
+            .notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(notice.to_string());
+    }
+
+    /// Retake the workspace lock after it was lost — the human's `rm -rf
+    /// .mush`, or a replacement of the lock's name — and swap the new guard in
+    /// for the orphaned one. `Err(())` means another mush owns the recreated
+    /// store now (or the store cannot be recreated at all); the caller raises
+    /// the one notice and stops saving.
+    fn retake_lock(&self) -> Result<(), ()> {
+        let Some(shared) = &self.lock else {
+            return Ok(());
+        };
+        // The store comes back through the one door that writes its ignore
+        // line (finding R18), before the lock is taken on the new file.
+        mush_core::session::ensure_mush_dir(&self.root).map_err(|_| ())?;
+        let guard = lock::acquire(&self.root).map_err(|_| ())?;
+        {
+            let mut cell = shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Replacing drops the old guard — its flock was on the orphaned
+            // inode — and keeps the new guard alive inside the shared cell for
+            // as long as the process (or this writer) lives.
+            *cell = Some(guard);
+        }
+        let resync = self
+            .resync_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(resync) = resync {
+            resync();
+        }
+        Ok(())
     }
 }
 
@@ -235,20 +312,38 @@ impl Drop for Alive {
 }
 
 impl Writer {
-    /// The writer for `root`. `lock` is the store's lock when the caller has
-    /// one: every save then first asks the lock's name whether it still leads
-    /// to the inode that was locked, and writes nothing when it does not
+    /// The writer for `root`. `lock` is the store's live lock when the caller
+    /// has one: every save then first asks the lock's name whether it still
+    /// leads to the inode that was locked, and writes nothing when it does not
     /// ([`lock::Identity::still_mine`]). A whole-file write or an `mv` over the
     /// lock's name is the one way a store comes to have two owners that no
     /// tool-level guard can see (finding E2); `None` is a writer built with no
     /// lock to check (a test, or a road that never took one).
     ///
+    /// A lost lock whose store can be recreated is retaken from the worker: the
+    /// new guard replaces the old one in the shared cell, the session is
+    /// written from the pending snapshot, and one notice says so. Another
+    /// mush already holding the recreated store stops this writer from saving
+    /// for good, with one notice (finding R18's store-deletion road, R5′).
+    ///
     /// A thread the OS will not give is returned as the error it is, never
     /// raised (see [`Self::run`]).
-    pub fn new(root: PathBuf, lock: Option<lock::Identity>) -> Result<Self, String> {
+    pub fn new(root: PathBuf, lock: Option<lock::Shared>) -> Result<Self, String> {
         let mut writer = Self::parked(root, lock);
         writer.run()?;
         Ok(writer)
+    }
+
+    /// Hand the writer's lock-retake road a way to resync the job journal from
+    /// the live registry after `.mush/` was recreated. Set before any snapshot
+    /// can be handed over.
+    pub fn with_journal_resync(self, resync: impl Fn() + Send + Sync + 'static) -> Self {
+        *self
+            .inner
+            .resync_journal
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(resync));
+        self
     }
 
     /// A writer that will never write, and the reason why: what `main` keeps
@@ -260,7 +355,7 @@ impl Writer {
     /// line instead of a startup that refuses the workspace over a thread. It
     /// carries the lock's identity like any other writer: a store whose lock
     /// was replaced is refused before it is a store with two owners.
-    pub fn without_worker(root: PathBuf, lock: Option<lock::Identity>, reason: String) -> Self {
+    pub fn without_worker(root: PathBuf, lock: Option<lock::Shared>, reason: String) -> Self {
         let writer = Self::parked(root, lock);
         writer.inner.fail(reason);
         writer
@@ -269,11 +364,14 @@ impl Writer {
     /// Everything but the thread, so a test can hand snapshots over before
     /// anything can write them — which is how what a burst costs is seen
     /// instead of raced. `new` is this and then [`Self::run`].
-    fn parked(root: PathBuf, lock: Option<lock::Identity>) -> Self {
+    fn parked(root: PathBuf, lock: Option<lock::Shared>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 root,
                 lock,
+                notice: Mutex::new(None),
+                blocked: AtomicBool::new(false),
+                resync_journal: Mutex::new(None),
                 pending: Mutex::new(Pending::default()),
                 #[cfg(test)]
                 writes: AtomicUsize::new(0),
@@ -362,6 +460,14 @@ impl SessionSave for Writer {
 
     fn take_error(&self) -> Option<String> {
         self.inner.failed.lock().unwrap().take()
+    }
+
+    fn take_notice(&self) -> Option<String> {
+        self.inner
+            .notice
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     fn store_is_mine(&self) -> Result<(), String> {
@@ -607,21 +713,27 @@ fn drain(inner: &Inner, mut retry: Option<Session>) -> Option<Session> {
 /// nothing left to write — the file is current, or the store is not this mush's
 /// any more, which no retry can change.
 fn attempt(inner: &Inner, mut session: Session) -> Option<Session> {
+    // Once another mush owns the recreated store, saving stops for good: every
+    // wake would only retry a flock that is still held and raise the same
+    // failure notice again (no 60 s retry loop of notices).
+    if inner.blocked.load(Ordering::SeqCst) {
+        return None;
+    }
     // The store is one writer's only while the lock's name still leads to the
     // inode this process locked. The model's write road refuses the store's own
-    // names, but the name is on the human's own disk: a whole-file write or an
-    // `mv` over it replaces it in one step, and from then on a second mush owns
-    // the store. Writing the conversation into somebody else's store is exactly
-    // the damage the lock exists to prevent, so a save that cannot prove the
-    // store is still this mush's writes nothing and leaves the refusal where the
-    // UI's tick reads it.
-    if let Err(why) = inner.store_is_mine() {
-        *inner.failed.lock().unwrap() = Some(why);
-        // The refusal is not a bad moment on a disk that may recover: the name
-        // has a different inode behind it for good, so a retry would be an
-        // attempt to write into another mush's store. The conversation is
-        // dropped rather than kept.
-        return None;
+    // names, but the name is on the human's own disk: `rm -rf .mush` removes it
+    // entirely, and a whole-file write or an `mv` replaces it in one step. A
+    // lost lock whose store can be recreated is retaken first (one notice);
+    // another mush already holding the new store stops this writer (one
+    // notice), instead of writing the conversation into somebody else's store.
+    if let Err(_why) = inner.store_is_mine() {
+        if inner.retake_lock().is_ok() {
+            inner.say("`.mush` was recreated and the lock was re-taken — saving again");
+        } else {
+            inner.blocked.store(true, Ordering::SeqCst);
+            inner.say("another mush now owns this workspace — not saving");
+            return None;
+        }
     }
     let wrote = session.save(&inner.root);
     #[cfg(test)]
@@ -1057,18 +1169,20 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The lock's name is what makes a store this process's. Once it has been
-    /// replaced — the human's own `mv`; no tool can do it, `write_file` refuses
-    /// the store's own names — this mush's flock is on an orphaned inode and a
-    /// second mush owns the store, so the save road refuses to write the
-    /// conversation over it and leaves the refusal for the UI (finding E2).
+    /// A lock name replaced under this mush — the human's own `mv`; no tool
+    /// can do it, `write_file` refuses the store's own names — leaves this
+    /// process's flock on an orphaned inode. With the store still there and no
+    /// other mush holding it, the writer recreates/retakes the lock, swaps the
+    /// new guard into the shared cell for the process, writes the pending
+    /// snapshot, and says so once (R5′).
     #[test]
-    fn a_save_refuses_a_lock_file_that_was_replaced() {
+    fn a_save_retakes_a_replaced_lock_and_writes_again() {
         let root = root("lock-replaced");
         mush_core::session::ensure_mush_dir(&root).unwrap();
         let guard = crate::lock::acquire(&root).unwrap();
+        let shared = crate::lock::shared(guard);
         let writer =
-            Writer::new(root.to_path_buf(), Some(guard.identity())).expect("the worker starts");
+            Writer::new(root.to_path_buf(), Some(shared.clone())).expect("the worker starts");
 
         // While the name still leads to the locked inode, the writer writes:
         // the check is the lock's identity, not a refusal.
@@ -1085,13 +1199,131 @@ mod tests {
 
         writer.save(saying("after the lock was replaced"));
         writer.flush();
-        let error = writer.take_error().expect("the refusal is reported");
-        assert!(error.contains("was replaced"), "{error}");
         assert_eq!(
             last_message(&root),
-            "before",
-            "the store still holds the last write it was this mush's to make"
+            "after the lock was replaced",
+            "the pending snapshot is written after the lock is retaken"
         );
+        assert!(
+            writer.take_error().is_none(),
+            "a retaken lock is not a write failure"
+        );
+        assert_eq!(
+            writer.take_notice().as_deref(),
+            Some("`.mush` was recreated and the lock was re-taken — saving again"),
+            "one notice says the store came back"
+        );
+        assert!(writer.take_notice().is_none(), "and it is said once");
+        let cell = shared.lock().unwrap();
+        assert!(
+            cell.as_ref()
+                .expect("the new guard is held in the shared cell")
+                .identity()
+                .still_mine()
+                .is_ok(),
+            "the new guard is on the lock name that is actually there"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The human's `rm -rf .mush` mid-run: the next save recreates the store
+    /// through `ensure_mush_dir` (ignore line and all), retakes the lock into
+    /// the shared cell for the process, rewrites the job journal from the live
+    /// registry once, writes the pending snapshot, and says so once. R5′, R18.
+    #[test]
+    fn a_save_recreates_a_removed_store_retakes_the_lock_and_resyncs_the_journal() {
+        use std::sync::atomic::AtomicUsize;
+
+        let root = root("store-removed");
+        mush_core::session::ensure_mush_dir(&root).unwrap();
+        let shared = crate::lock::shared(crate::lock::acquire(&root).unwrap());
+        let resyncs = Arc::new(AtomicUsize::new(0));
+        let seen = resyncs.clone();
+        let writer = Writer::new(root.to_path_buf(), Some(shared.clone()))
+            .expect("the worker starts")
+            .with_journal_resync(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+            });
+
+        writer.save(saying("before"));
+        writer.flush();
+        assert_eq!(last_message(&root), "before");
+
+        fs::remove_dir_all(root.join(".mush")).unwrap();
+        writer.save(saying("after the store was removed"));
+        writer.flush();
+        assert_eq!(last_message(&root), "after the store was removed");
+        assert_eq!(
+            fs::read_to_string(root.join(".mush/.gitignore")).unwrap(),
+            "*\n",
+            "the recreated store ignores itself, so the save is not untracked work"
+        );
+        assert_eq!(
+            writer.take_notice().as_deref(),
+            Some("`.mush` was recreated and the lock was re-taken — saving again"),
+            "one notice says the store came back"
+        );
+        assert!(writer.take_notice().is_none(), "and it is said once");
+        assert!(
+            writer.take_error().is_none(),
+            "the recovery is a notice, not a failure"
+        );
+        assert_eq!(
+            resyncs.load(Ordering::SeqCst),
+            1,
+            "the live job journal is rewritten once, after the lock is retaken"
+        );
+        let cell = shared.lock().unwrap();
+        assert!(
+            cell.as_ref()
+                .expect("the new guard is held in the shared cell")
+                .identity()
+                .still_mine()
+                .is_ok(),
+            "the new guard is on the recreated store's lock name"
+        );
+        drop(cell);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Another mush already owns the recreated store: the writer says one
+    /// notice, writes nothing, and never retries on later wakes (no 60 s retry
+    /// loop of notices). R5′.
+    #[test]
+    fn a_save_stops_when_another_mush_owns_the_recreated_store() {
+        let root = root("lock-taken");
+        mush_core::session::ensure_mush_dir(&root).unwrap();
+        let shared = crate::lock::shared(crate::lock::acquire(&root).unwrap());
+        let writer = Writer::new(root.to_path_buf(), Some(shared)).expect("the worker starts");
+
+        // The human removed the store and a second mush recreated and locked
+        // it: this mush's lock name and inode are gone.
+        fs::remove_dir_all(root.join(".mush")).unwrap();
+        mush_core::session::ensure_mush_dir(&root).unwrap();
+        let other = crate::lock::acquire(&root).unwrap();
+
+        for text in ["first snapshot", "second snapshot", "third snapshot"] {
+            writer.save(saying(text));
+            writer.flush();
+        }
+        assert!(
+            !session_path(&root).exists(),
+            "nothing may be written into the store another mush owns"
+        );
+        assert_eq!(
+            writer.take_notice().as_deref(),
+            Some("another mush now owns this workspace — not saving"),
+            "the one notice names the reason"
+        );
+        assert!(
+            writer.take_notice().is_none(),
+            "and the stopped writer does not repeat it"
+        );
+        assert!(
+            writer.take_error().is_none(),
+            "it is a notice, not an error"
+        );
+        drop(other);
         let _ = fs::remove_dir_all(&root);
     }
 

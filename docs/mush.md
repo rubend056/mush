@@ -1105,6 +1105,7 @@ What the audit that shaped this section found, and the defects each rule fixed:
     session.json   # the conversation, model, provider, endpoint, a stated window, and stored failures
     session.json.previous  # the conversation the last new chat cleared
     session.json.bak, .bak.2, …  # an unreadable session, set aside so the next save cannot destroy it
+    jobs.json      # the live process-group ledger: one entry per running command group, so the next mush can reap what a crash left behind
     wt/            # isolated agents' git worktrees (when used)
     paste/         # pictures pasted into the chat (Ctrl-V, or a path from outside)
     mush.sock      # the attach socket, while mush runs
@@ -1281,6 +1282,36 @@ again. A restored agent comes back **at rest**:
 its row shows how its last run ended, its mailbox is live, and the human's next
 message is what starts it. Opening mush is not a request.
 
+**What `rm -rf .mush` takes, and what it does not (R5′).** The store is
+everything mush keeps between runs, and the human's own `rm -rf .mush` (or a
+`git clean -xfd`; a shell command can run either — no tool-level guard can stop
+it, so the recovery below is what makes it survivable) removes it while mush is
+running. What keeps going: the root and shared children work in the workspace
+root, which the removal does not touch, and every job's process group lives
+outside the store — its commands keep running, its journal entry stays in
+memory. What stops: an isolated child's checkout lives at `.mush/wt/<id>`, inside
+the removed directory, so the run's next turn boundary sees the checkout gone
+and stops cleanly through the ordinary Stop machinery (`Stop::Removed`: cancel
+flag, child cascade, `kill_owned`) with one notice naming the branch that is
+still in the main `.git` and the road back — a resume rebuilds the checkout
+from `mush/<id>`. Nothing about the removal kills the root or a job. On the
+next save the session writer finds its lock name gone: it recreates `.mush/`
+through `ensure_mush_dir` (with the `*` ignore line), retakes the workspace lock
+into the shared cell held for the process, rewrites `.mush/jobs.json` from the
+live registry, writes the pending snapshot, and says one notice (`` `.mush` was
+recreated and the lock was re-taken — saving again ``). If another mush already
+owns the recreated store, this one writes nothing, says one notice (`another
+mush now owns this workspace — not saving`) and stops saving for good rather
+than retrying a held flock on every tick. A start after the deletion finds no
+conversation, but git still holds the `mush/<id>` branches, so the startup
+notice names them (`the conversation is gone, but git still holds mush/7 — the
+branches remain; a resume rebuilds the checkout`). What is not brought back
+mid-run: the attach socket (`.mush/mush.sock` stays down until the next start),
+a deleted checkout of a running child's worktree (a resume rebuilds it from the
+branch), pasted images under `.mush/paste/`, and `session.json.previous`. The
+whole road is best-effort against an unlinked directory: a write racing the
+removal can still fail, and the next save tries again.
+
 ---
 
 ## 5.5 Subagents: actors, not a framework
@@ -1408,6 +1439,30 @@ hardcoded): without it a hung background job held its slot, its process group an
 scratch files until mush quit, and the kill says so — `#c3 killed: it ran past
 the 4h ceiling · 4h00m · cargo run`. There is no knob, on purpose: a ceiling a
 config can raise is not a ceiling on the disk every agent shares.
+
+**The job journal and the startup reap (R4′).** Every live process group the
+registry holds — a job's, and a foreground call's while it is held — is
+written synchronously to `.mush/jobs.json`: one entry per group carrying the
+leader's pid and `/proc/<pid>/stat` start time, the owner mush's pid and start
+time, and the kernel's `boot_id`. The entry is removed synchronously when the
+group is known dead (a clean end, or a kill with no `kill_failure` sentence); a
+kill that could not finish its group keeps the entry, so the next mush still
+kills it. At startup, after the workspace lock is taken and before any actor
+or frame is made, mush reads the journal and kills each recorded group it can
+still prove: the leader's live start time must equal the recorded one, or —
+when the leader was already reaped — `/proc` must still show members in that
+group. A pid the kernel recycled has a different start time and is never
+signalled; an entry written on another boot (different `boot_id`) is invalid
+because start ticks are since boot; an entry whose owner mush (pid and start
+time) is still alive is that mush's to manage. What was stopped is said once on
+the startup bar (`stopped N leftover process groups from a previous mush`), and
+the journal is rewritten with only what still could not be killed. Processes
+that left their group (`setsid`, `setpgid`, a daemon that made its own session)
+are outside the group identity and outside this reach — the same accepted limit
+as `Job::kill` — and a platform without `/proc` skips the reap gracefully
+rather than guessing. The journal never creates `.mush/`: if the store is gone
+the entry stays in memory, and the session writer's recovery rewrites it after
+it recreates the store.
 
 A parent's `status` lists its direct children's **live** jobs too, in the same
 `jobs:` section, owner-tagged and headline-only — `#c2 running 3s · agent #1 ·

@@ -2603,6 +2603,13 @@ impl App {
         if let Some(error) = self.session_save.take_error() {
             self.session_save_failed(error);
         }
+        // A one-line notice the writer owes that is not a failure — the store
+        // was recreated and its lock retaken, or another mush now owns the
+        // workspace and this one stopped saving — is said once on the bar.
+        if let Some(notice) = self.session_save.take_notice() {
+            self.say(notice);
+            self.dirty_screen = true;
+        }
     }
 
     fn on_agent(&mut self, id: AgentId, event: AgentEvent) {
@@ -5189,6 +5196,10 @@ impl App {
             .session_save
             .take_error()
             .map(|error| self.session_save_failed(error));
+        if let Some(notice) = self.session_save.take_notice() {
+            self.say(notice);
+            self.dirty_screen = true;
+        }
         // A save is a moment the state is being fixed; the repository is part
         // of that picture, so refresh it here rather than leaving the bar with
         // a read older than the file on disk (finding P8). Only the human-
@@ -18689,7 +18700,7 @@ mod tests {
         mush_core::session::ensure_mush_dir(&root).unwrap();
         let guard = crate::lock::acquire(&root).unwrap();
         let writer = Arc::new(
-            session_save::Writer::new(root.to_path_buf(), Some(guard.identity()))
+            session_save::Writer::new(root.to_path_buf(), Some(crate::lock::shared(guard)))
                 .expect("the worker starts"),
         );
         let (mut app, _rx) = app_root(&root, None, writer.clone());

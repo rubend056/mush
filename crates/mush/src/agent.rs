@@ -250,6 +250,11 @@ pub enum Stop {
     /// Mush ended the run itself: `App::park_history` reclaimed the thread, or
     /// the whole tree is going away (`Ctrl-N`). Not an ending, and not news.
     Reclaimed,
+    /// The run's own worktree was removed while it was in flight — the human's
+    /// `rm -rf .mush` or a `git clean` took `.mush/wt/<id>` from under it. The
+    /// run has nowhere to work, so mush stopped it cleanly; the branch is still
+    /// in the main `.git`, and a resume rebuilds the checkout from it.
+    Removed,
     /// A stop that came back from a stored session, where who asked is not
     /// recorded — the session keeps how a run *ended*, not the hand that ended
     /// it. Its line names no stopper rather than guessing one.
@@ -271,6 +276,9 @@ impl Stop {
             }
             Stop::Reclaimed => {
                 "mush reclaimed its thread while the run was in flight — it is parked, not ended"
+            }
+            Stop::Removed => {
+                "its worktree was removed while the run was in flight, so no result is coming"
             }
             Stop::Unrecorded => "the run ended before it finished, so no result is coming",
         }
@@ -2683,6 +2691,44 @@ fn stop_work(actor: &Actor, state: &mut ActorState, whose: Stop, cancel: Option<
     }
 }
 
+/// The one notice line for an isolated run whose checkout vanished from under
+/// it: it names the agent, the branch that still survives in the main `.git`,
+/// and the road back (a resume rebuilds the checkout from that branch).
+fn worktree_removed_line(id: u64, branch: &str) -> String {
+    format!(
+        "#{id}'s worktree was removed while its run was in flight — run stopped; `{branch}` is \
+         still in git, a resume rebuilds the checkout"
+    )
+}
+
+/// Stop this run cleanly if the actor's own linked worktree has vanished while
+/// the run was in flight — the human's `rm -rf .mush` takes `.mush/wt/<id>`
+/// with it, while the `mush/<id>` branch stays in the main `.git`.
+///
+/// Only an isolated actor is checked (`branch` is `Some`): the root and a
+/// shared child work in the workspace root, which `rm -rf .mush` does not
+/// remove, so their runs — and every job whose cwd is the root — keep going.
+/// The strict predicate is the same one the commit guard and the worktree door
+/// ask: a directory that is no longer its own linked worktree is nowhere this
+/// run can write. The stop goes through the existing machinery — the cancel
+/// flag, the `Stop` cause, `registry.kill_owned` and the child cascade
+/// ([`stop_work`]) — and the one notice is emitted once, before the caller
+/// returns `CANCELLED`.
+fn stop_if_worktree_removed(actor: &Actor, state: &mut ActorState, cancel: &AtomicBool) -> bool {
+    let Some(branch) = actor.branch.as_deref() else {
+        return false;
+    };
+    if git::is_checkout(actor.ws.root()) {
+        return false;
+    }
+    stop_work(actor, state, Stop::Removed, Some(cancel));
+    actor.ctx.emit(
+        actor.id,
+        AgentEvent::Notice(worktree_removed_line(actor.id, branch)),
+    );
+    true
+}
+
 /// Fold one mailbox command into the actor's transcript.
 fn absorb(
     actor: &Actor,
@@ -3565,6 +3611,11 @@ fn run_turns(
         if cancel.load(Ordering::SeqCst) {
             return Err(CANCELLED.to_string());
         }
+        // An isolated run whose checkout was removed mid-run has nowhere to
+        // write: stop it cleanly with one notice at the turn boundary.
+        if stop_if_worktree_removed(actor, state, cancel) {
+            return Err(CANCELLED.to_string());
+        }
 
         // The pictures a conversation keeps are bounded in bytes, not tokens
         // ([`IMAGE_BYTES_KEPT`](mush_core::message::IMAGE_BYTES_KEPT), finding
@@ -3828,6 +3879,11 @@ fn run_turns(
         if cancel.load(Ordering::SeqCst) {
             return Err(CANCELLED.to_string());
         }
+        // `.mush` may have gone while the model call was in flight; drop the
+        // reply and stop cleanly before it can be recorded or run.
+        if stop_if_worktree_removed(actor, state, cancel) {
+            return Err(CANCELLED.to_string());
+        }
 
         messages.push(assistant.clone());
         actor.ctx.emit(actor.id, AgentEvent::Message(assistant));
@@ -4008,6 +4064,17 @@ fn run_turns(
             // unanswered tool calls behind.
             drain_signals(actor, cancel, state);
             if cancel.load(Ordering::SeqCst) {
+                for skipped in &tool_calls[index..] {
+                    let message = Message::tool(skipped.id.clone(), format!("error: {CANCELLED}"));
+                    messages.push(message.clone());
+                    actor.ctx.emit(actor.id, AgentEvent::Message(message));
+                }
+                return Err(CANCELLED.to_string());
+            }
+            // The worktree can vanish between calls of one batch too; check
+            // before each call, answer the rest as cancelled so no call dangles,
+            // and stop the run cleanly with the one notice.
+            if stop_if_worktree_removed(actor, state, cancel) {
                 for skipped in &tool_calls[index..] {
                     let message = Message::tool(skipped.id.clone(), format!("error: {CANCELLED}"));
                     messages.push(message.clone());
@@ -26480,5 +26547,92 @@ mod tests {
             "the road is named without claiming an ancestry the books do not hold: {answer}"
         );
         let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// An isolated run whose own worktree was removed from under it — the
+    /// human's `rm -rf .mush` takes `.mush/wt/<id>` with it while `mush/<id>`
+    /// stays in the main `.git` — stops cleanly through the existing Stop
+    /// machinery: cancel is set, the cause is `Stop::Removed`, children get the
+    /// cascade, one notice names the surviving branch and the road back, and
+    /// the branch is still there. A shared actor and a checkout that is still
+    /// its own linked worktree are never stopped by this check. R5′.
+    #[test]
+    fn a_removed_worktree_stops_an_isolated_run_cleanly_with_one_notice() {
+        let root = init_git_repo("removed-worktree");
+        git_in(&root, &["branch", "mush/7"]);
+        let (wt, unplaced) =
+            git::ensure_worktree(&root, 7, "mush/7").expect("the worktree is made");
+        assert!(unplaced.is_empty());
+
+        let (mut actor, events, _mailbox) = recording_actor("removed-worktree");
+        actor.branch = Some("mush/7".to_string());
+        actor.ws = Workspace::new(&wt).unwrap();
+
+        let mut state = ActorState::default();
+        let cancel = AtomicBool::new(false);
+        assert!(
+            !stop_if_worktree_removed(&actor, &mut state, &cancel),
+            "a checkout that is still its own linked worktree keeps running"
+        );
+        assert!(!cancel.load(Ordering::SeqCst));
+        assert_eq!(state.stop, None);
+
+        // The human's `rm -rf .mush`: `.mush/wt/7` is gone; the branch is not.
+        fs::remove_dir_all(&wt).unwrap();
+        assert!(!git::is_checkout(&wt));
+        let (child_tx, child_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, child_tx);
+        assert!(
+            stop_if_worktree_removed(&actor, &mut state, &cancel),
+            "a run whose checkout vanished is stopped"
+        );
+        assert!(
+            cancel.load(Ordering::SeqCst),
+            "the run's cancel flag is set"
+        );
+        assert_eq!(
+            state.stop,
+            Some(Stop::Removed),
+            "the cause is the removed checkout"
+        );
+        assert!(
+            matches!(child_rx.try_recv(), Ok(AgentMsg::Stop(Stop::Cascaded))),
+            "the children are told through the same cascade"
+        );
+        assert!(
+            git_rev_parse(&root, "refs/heads/mush/7").is_some(),
+            "the branch is still in the main .git"
+        );
+        let notices: Vec<String> = events
+            .events_for(AgentId(7))
+            .into_iter()
+            .filter_map(|event| match event {
+                AgentEvent::Notice(line) => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice, not one per turn: {notices:?}"
+        );
+        let notice = &notices[0];
+        assert!(notice.contains("#7"), "{notice}");
+        assert!(notice.contains("mush/7"), "{notice}");
+        assert!(notice.contains("still in git"), "{notice}");
+        assert!(notice.contains("resume rebuilds the checkout"), "{notice}");
+
+        // A shared actor (root or shared child) has no worktree of its own to
+        // lose: its root is not a linked checkout and it must not be stopped
+        // by this check.
+        let (mut shared, _events, _mailbox) = recording_actor("removed-shared");
+        shared.branch = None;
+        let mut shared_state = ActorState::default();
+        let shared_cancel = AtomicBool::new(false);
+        assert!(
+            !stop_if_worktree_removed(&shared, &mut shared_state, &shared_cancel),
+            "a shared run has no worktree of its own to lose"
+        );
+        assert!(!shared_cancel.load(Ordering::SeqCst));
     }
 }

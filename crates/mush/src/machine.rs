@@ -137,17 +137,16 @@ pub trait Job: Send {
     /// one: the real [`Shell`] starts every command with `process_group(0)`, so
     /// its leader's pid *is* the group's id.
     ///
-    /// Test-only: the watcher never needs the number — [`Job::kill`] and
-    /// [`Job::end_group`] reach the group without naming it — and the one
-    /// caller that asks is the fixture that must guard a group the moment it
-    /// exists, before the file that claims to name it has been written.
+    /// The registry reads it in production to journal every live group in
+    /// `.mush/jobs.json`, so a crash's leftovers can be found and killed by the
+    /// next mush in the same workspace; the same number is what a test's
+    /// fixture guards the moment a group exists.
     ///
     /// `None` is the default and the honest answer for a job that leads no
     /// group of its own: a scripted stand-in, a machine whose commands share
     /// mush's group. A job that *wraps* another answers `None` too — a decorator
     /// leads nothing — so a caller that needs the group must ask the job that
     /// leads it, never a wrapper around it.
-    #[cfg(test)]
     fn process_group(&self) -> Option<u32> {
         None
     }
@@ -574,7 +573,6 @@ impl Job for Running {
         (self.out.tail(cap), self.err.tail(cap))
     }
 
-    #[cfg(test)]
     fn process_group(&self) -> Option<u32> {
         // `Shell` gave the child `process_group(0)`, so the leader's pid is the
         // group's id the moment the child exists; a platform without process
@@ -669,12 +667,40 @@ impl Job for Running {
 ///
 /// `ESRCH` — "the group is already gone" — is returned rather than read here:
 /// [`Job::kill`] reads it as a kill that had nothing left to take, and
-/// [`Job::end_group`] as nothing left to end.
+/// [`Job::end_group`] as nothing left to end. The startup reap reads it the
+/// same way.
 #[cfg(unix)]
-fn kill_group(group: u32) -> Result<(), rustix::io::Errno> {
+pub(crate) fn kill_group(group: u32) -> Result<(), rustix::io::Errno> {
     let pgid = rustix::process::Pid::from_raw(group as i32)
         .expect("a child's pid is never 0, and a process group id is a pid");
     rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL)
+}
+
+/// The start time of `pid` from `/proc/<pid>/stat`, in clock ticks since boot:
+/// field 22 of the stat line, which is index 19 after the last `)` of the
+/// `comm` field (the fields resume at `state`, field 3).
+///
+/// This is the identity half a reclaimed pid cannot forge: a process group
+/// recorded in `.mush/jobs.json` is only signalled if the live leader's start
+/// time still matches the number written beside its pid — a pid the kernel
+/// reissued to somebody else's process has a different start time, or none at
+/// all. `None` when `/proc` cannot be read (non-Linux, a vanished pid).
+pub(crate) fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The kernel's boot id from `/proc/sys/kernel/random/boot_id`, trimmed, or
+/// `None` where `/proc` does not carry it (a platform without `/proc`).
+///
+/// A journal entry carries it so a reboot invalidates every recorded process
+/// identity: start times are ticks since boot, and a pid recycled on a new boot
+/// could otherwise land on the same pair of numbers.
+pub(crate) fn boot_id() -> Option<String> {
+    let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = id.trim();
+    (!id.is_empty()).then(|| id.to_string())
 }
 
 /// The pids a process group still holds, read from `/proc`.

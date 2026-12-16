@@ -44,7 +44,7 @@ use ratatui::crossterm::terminal::{
 use ratatui::Terminal;
 
 use mush_core::text::mask_key;
-use mush_core::{config, session, Config, Overrides, Session, UserConfig, Workspace};
+use mush_core::{config, git, session, Config, Overrides, Session, UserConfig, Workspace};
 use serde_json::Value;
 
 use app::{App, ConfigCell, Msg};
@@ -702,6 +702,33 @@ fn unreadable_session_notice(
     }
 }
 
+/// The one startup notice when there is no stored conversation but git still
+/// holds isolated work: the human's `rm -rf .mush` removes the chat (the store
+/// is everything in `.mush/`) and every isolated child's checkout, while the
+/// `mush/<id>` branches stay in the main `.git`. Saying so names the branches
+/// that remain and the road back — a resume puts a checkout back on its branch
+/// (`git::ensure_worktree`). `None` when there is no residue to name.
+fn absent_session_notice(root: &Path) -> Option<String> {
+    let mut ids = git::isolated_ids(root).unwrap_or_default();
+    ids.extend(
+        git::worktrees(root)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|worktree| worktree.id),
+    );
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = ids.iter().map(|id| git::branch_name(*id)).collect();
+    Some(format!(
+        "the conversation is gone, but git still holds {} — the branches remain; a resume \
+         rebuilds the checkout",
+        git::named_paths(&names)
+    ))
+}
+
 /// The layers `--print-config` describes, resolved for `dir`.
 ///
 /// A read and nothing else: no `.mush/` is created, no lock is taken and no
@@ -1061,7 +1088,18 @@ fn run() -> Result<(), Box<dyn Error>> {
     // that write is a whole-file replace on a minute's debounce, so the two
     // conversations would erase each other in turn. A refused start leaves the
     // store exactly as it found it (see `lock`).
-    let lock = lock::acquire(workspace.root())?;
+    //
+    // The guard lives in a shared cell because the session writer can replace
+    // it: if `.mush/` is removed mid-run and recreated, the writer retakes this
+    // lock and the new guard must stay alive for the process, not be dropped
+    // with the local that acquired it (R5′).
+    let lock = lock::shared(lock::acquire(workspace.root())?);
+    // The store is ours now and no actor or frame exists yet: kill leftover
+    // process groups a crashed previous mush left in `.mush/jobs.json`, before
+    // anything this run starts can be mistaken for one of them. Best-effort and
+    // Linux-`/proc`-only; the single notice line is painted below with the
+    // other startup notices.
+    let reap_notice = jobs::reap_leftovers(workspace.root());
     // A mush that is signalled ends through the same road `Ctrl-Q` takes — the
     // exit flush, the actors' endings, the kill walk, the writer's thread — and
     // the socket and the terminal go back last, after it (finding R3), instead
@@ -1091,21 +1129,28 @@ fn run() -> Result<(), Box<dyn Error>> {
     // write, and the human is told — the app opens empty either way, and an
     // empty app with no explanation is how a lost conversation reads as one
     // that was never there.
-    let (stored, unreadable) = match session::Session::read(workspace.root()) {
-        session::Stored::Loaded(session) => (Some(session), None),
-        session::Stored::Absent => (None, None),
+    let (stored, unreadable, absent_notice) = match session::Session::read(workspace.root()) {
+        session::Stored::Loaded(session) => (Some(session), None, None),
+        session::Stored::Absent => (None, None, absent_session_notice(workspace.root())),
         session::Stored::Unusable(reason) => {
             let kept = session::keep_unreadable(workspace.root());
             (
                 None,
                 Some(unreadable_session_notice(&workspace, &reason, kept)),
+                None,
             )
         }
     };
     let resolved = config::resolve(&overrides, &home.config, stored.as_ref())?;
     // The lines a stored layer owes the human travel to the frame with the
     // config; the config itself is cloned into the cell below.
-    let notices = resolved.notices;
+    let mut notices = resolved.notices;
+    if let Some(notice) = absent_notice {
+        notices.push(notice);
+    }
+    if let Some(notice) = reap_notice {
+        notices.push(notice);
+    }
     let config = resolved.config;
 
     // Model discovery happens *after* the first frame, on its own thread. A
@@ -1122,22 +1167,30 @@ fn run() -> Result<(), Box<dyn Error>> {
     // the screen without reaching the actors (finding B7).
     let cell = ConfigCell::own(config);
     let root = agent::spawn(cell.handle(), tx.clone(), workspace.root().to_path_buf());
+    // The job journal lives in this workspace's store: every live process
+    // group the registry holds is written there so the next mush can reap what
+    // a crash leaves behind (R4′). Best-effort — nothing creates `.mush/`.
+    root.jobs.set_journal(session::jobs_path(workspace.root()));
     // The session goes out through its own thread: the UI thread hands a
     // snapshot over and keeps painting (see `session_save`). `App`'s drop is the
-    // exit flush. The writer is handed the lock's identity, so a save after the
-    // lock's *name* was replaced — a tool cannot do it, the human's `mv` can —
-    // is refused rather than written into a store a second mush now owns; and a
-    // thread the OS will not give is not a reason to refuse the workspace: the
-    // writer returns its spawn failure, and a writer with no worker reports
-    // every flush at once, on the status line (finding E7).
+    // exit flush. The writer holds the live lock guard in its shared cell: a
+    // save after the lock's name was replaced or the store removed is retaken
+    // when the store can be recreated, and refused with one notice when another
+    // mush now owns it (R5′); and a thread the OS will not give is not a reason
+    // to refuse the workspace: the writer returns its spawn failure, and a
+    // writer with no worker reports every flush at once, on the status line
+    // (finding E7).
     let save: Arc<dyn session_save::SessionSave> =
-        match session_save::Writer::new(workspace.root().to_path_buf(), Some(lock.identity())) {
-            Ok(writer) => Arc::new(writer),
+        match session_save::Writer::new(workspace.root().to_path_buf(), Some(lock.clone())) {
+            Ok(writer) => {
+                let jobs = root.jobs.clone();
+                Arc::new(writer.with_journal_resync(move || jobs.resync_journal()))
+            }
             Err(error) => {
                 eprintln!("mush: the session will not be saved — {error}");
                 Arc::new(session_save::Writer::without_worker(
                     workspace.root().to_path_buf(),
-                    Some(lock.identity()),
+                    Some(lock.clone()),
                     error,
                 ))
             }
@@ -3608,5 +3661,54 @@ mod tests {
                 "the id's own words still read, defanged: {line:?}"
             );
         }
+    }
+
+    /// A removed store that leaves isolated branches behind is not a silent
+    /// empty start: the open-side notice names the `mush/<id>` branches git
+    /// still holds and the road back, and stays quiet when there is no residue
+    /// (R5′, R18).
+    #[test]
+    fn an_absent_session_names_the_isolated_branches_git_still_holds() {
+        use std::process::Command;
+
+        let scratch = Scratch::new("main-absent-session");
+        let root = scratch.path();
+        let git = |args: &[&str]| {
+            let status = Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "init"]);
+        git(&["branch", "feature"]);
+        git(&["branch", "mush/handmade"]);
+        assert_eq!(
+            absent_session_notice(root),
+            None,
+            "a branch that is not an isolated id is no residue to name"
+        );
+
+        git(&["branch", "mush/7"]);
+        git(&["branch", "mush/12"]);
+        let notice = absent_session_notice(root).expect("the isolated branches are residue");
+        assert!(notice.contains("the conversation is gone"), "{notice}");
+        assert!(
+            notice.contains("mush/7, mush/12"),
+            "the notice names the branches in id order: {notice}"
+        );
+        assert!(!notice.contains("mush/handmade"), "{notice}");
+        assert!(notice.contains("the branches remain"), "{notice}");
+        assert!(
+            notice.contains("a resume rebuilds the checkout"),
+            "{notice}"
+        );
     }
 }
