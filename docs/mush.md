@@ -215,9 +215,9 @@ delegation tool, and three that manage what an agent started:
 | `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — the walk is the whole workspace, and a narrower question is `shell`'s (`rg -n -w`) — and no word toggle exists anywhere: the word is the rule above |
 | `shell` | `command`, `description?`, `run_in_background?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); `description` is an optional 5–10 word label shown in the call row instead of the raw command; a command that outlives `CMD_DETACH_AFTER` (10 s) detaches into a job by itself and a job is killed after 4h, `run_in_background` starts a job at once (the old `detach` key is still read as an alias), `exclusive` takes the machine lock (§5.6); 120 s timeout (the fallback when the job budget is full), output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so |
 | `spawn_agent` | `brief`, `title?`, `base?` | a new agent with its own transcript; `title` names its row, and `base` forks a worktree on `mush/<id>` for it (§5.5) |
-| `status` | — | your children and your jobs in one listing: each child's state and branch, each job's state, age and command; `✉` marks a result you have not read; a listing, not a delivery — `wait` hands results over |
-| `control` | `id`, `action`, `text?` | stop or message one, naming it as `status` prints it (`2` for a child, `c2` for a job); a job can only be stopped |
-| `wait` | `on?` | blocks until every child and every job you own has finished, then one digest; returns at once when there is nothing to wait for; a subagent also waits out another agent's machine lock, gives up after 10 minutes, and a message to it ends the wait early; `on` narrows it to one thing, named as `status` prints it — the rest keeps running, but any result you have not read ends the wait too |
+| `status` | — | your children and your jobs in one listing — your own jobs (running and recently ended) plus the live jobs a direct child started, owner-tagged — with each child's state and branch, each job's state, age and command; `✉` marks a result you have not read; a listing, not a delivery — `wait` hands results over |
+| `control` | `id`, `action`, `text?` | stop or message one, naming it as `status` prints it (`2` for a child, `c2` for a job): a job may be your own or a direct child's, a Stop on a child cascades to its descendants, and a job can only be stopped |
+| `wait` | `on?` | blocks until every child and every job you own has finished — a direct child's job is not waited on (`status` shows it, `control stop` ends it) — then one digest; returns at once when there is nothing to wait for; a subagent also waits out another agent's machine lock, gives up after 10 minutes, and a message to it ends the wait early; `on` narrows it to one thing, named as `status` prints it — the rest keeps running, but any result you have not read ends the wait too |
 
 The `spawn_agent` row is omitted from a leaf agent's schema, which is what bounds
 the tree, so a root has eleven tools and a leaf ten; the `status`, `control` and
@@ -1337,6 +1337,20 @@ the flag it sets is *shared with the UI* when the run starts, so the HTTP reader
 polls it between short socket slices and Ctrl-C interrupts a model that has not
 answered yet. The row shows `⊘` while the cancel is in flight.
 
+A `Stop` **cascades to descendants**: the actor forwards it to every child in its
+books, and the UI's `c` key sends it to every descendant through the tree's
+parent links, so one keypress stops the whole subtree and each actor killed
+kills the jobs it started. A forwarded Stop travels as `Stop::Cascaded`: its
+line says a stop aimed at an ancestor stopped the run, and it is **not news**, so
+a stopped child's report cannot wake its just-stopped parent into a fresh model
+run; a direct human or parent Stop keeps today's news semantics and names its
+hand. The cascade is asynchronous — `control stop #child` answers before the
+descendants die — and the actor-side forward crosses live actor edges only (a
+parked or cut-off child has nothing to receive it; the UI's own key is the one
+road that crosses such an edge). One keypress therefore yields N stopped endings
+and N commits on isolated branches, and stopped worktrees are kept (a stopped
+run is resumable, so its checkout is not swept).
+
 ---
 
 ## 5.6 The machine is shared: jobs, detachment, one lock
@@ -1377,12 +1391,26 @@ against `MAX_AGENTS`, and the budget is one machine-wide cap rather than a
 per-agent one, since a per-agent cap would let every agent `MAX_AGENTS` allows
 hold eight builds each. They die with their agent (`Shutdown`, Ctrl-N), with
 mush itself — its process groups are killed on exit — and with a `Stop` aimed at
-their owner, because Ctrl-C means “stop the work in flight”, and a job is work
+their owner — or at any ancestor of their owner, since a Stop cascades down the
+tree — because Ctrl-C means “stop the work in flight”, and a job is work
 in flight. A job also has an age ceiling, `JOB_MAX_AGE` (4 h of wall time,
 hardcoded): without it a hung background job held its slot, its process group and its
 scratch files until mush quit, and the kill says so — `#c3 killed: it ran past
 the 4h ceiling · 4h00m · cargo run`. There is no knob, on purpose: a ceiling a
 config can raise is not a ceiling on the disk every agent shares.
+
+A parent's `status` lists its direct children's **live** jobs too, in the same
+`jobs:` section, owner-tagged and headline-only — `#c2 running 3s · agent #1 ·
+cargo test` — sharing the one `STATUS_WINDOW` budget with the parent's own jobs;
+there are no output windows for a child's job and no ended child jobs (an ended
+job is the child's own report, while `control stop #cN` on a direct child's job
+still answers the ending line if the record is resolvable). `control stop` on a
+job id reaches the agent's own jobs and its direct children's; a grandchild's
+job is reached through its parent's cascade (`control stop #child`), and any
+other owner keeps the foreign-owner refusal. `wait` stays own-only:
+`wait({on:"cN"})` on a child's job refuses with the owner's id and points at
+`control stop #cN`, and a bare `wait` can still say there is nothing to wait for
+while a direct child's job runs.
 
 **3. One command at a time may own the machine.**
 `shell({command, exclusive: true})` takes a workspace-wide lock.

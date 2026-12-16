@@ -839,14 +839,15 @@ impl Refused {
                 Self::lock_road()
             ),
             // The budget is machine-wide, so the two moves are not always the
-            // asker's to make: a sibling's jobs are neither its to stop
-            // (`Registry::stop` refuses another agent's job) nor its to wait for
-            // (`wait` covers what the agent owns). Saying so is the difference
-            // between an instruction and a wild goose chase.
+            // asker's to make: a sibling's jobs are neither its to stop nor its
+            // to wait for (`control stop` reaches a direct child's job, and
+            // `wait` covers only what the agent owns). Saying so is the
+            // difference between an instruction and a wild goose chase.
             Refused::Budget => format!(
                 "cannot run in background: {MAX_JOBS} commands are already running as jobs (the limit is \
-                 machine-wide). Stop one of your own with control, or wait for one of your own with \
-                 wait; a sibling's job is neither — work without it until a slot frees"
+                 machine-wide). Stop one of your own — or a direct child's — with control, or \
+                 wait for one of your own with wait; a sibling's job is neither, and a child's job \
+                 cannot be waited on — work without it until a slot frees"
             ),
             Refused::Thread(error) => format!("could not start the job: {error}"),
             // The quit road is running: the command was not started, and the
@@ -1395,12 +1396,25 @@ impl Registry {
     }
 
     /// Ask one job to stop, and report the line its owner reads. A job that has
-    /// already ended is not an error: it is an answer.
+    /// already ended is not an error: it is an answer. The single-owner
+    /// shorthand the tests use; `control` resolves through [`Registry::stop_for`].
+    #[cfg(test)]
     pub fn stop(&self, owner: u64, id: JobId) -> Result<String, String> {
+        self.stop_for(id, |candidate| candidate == owner)
+    }
+
+    /// Ask one job to stop on behalf of a caller whose reach is `may_stop`:
+    /// the owner itself, or its direct parent (the actor's `control stop`
+    /// reaches its own jobs and its direct children's; a grandchild's job is
+    /// reached through its parent's own cascade, not by id). A job outside
+    /// that set keeps the foreign-owner refusal [`Registry::stop`] has always
+    /// given, and an id no job has keeps [`unknown_job`]. One body for both
+    /// roads, so the sentences cannot drift apart.
+    pub fn stop_for(&self, id: JobId, may_stop: impl Fn(u64) -> bool) -> Result<String, String> {
         let record = self.jobs().into_iter().find(|record| record.id == id);
         match record {
             None => Err(unknown_job(id)),
-            Some(record) if record.owner != owner => {
+            Some(record) if !may_stop(record.owner) => {
                 Err(format!("job {id} belongs to agent #{}", record.owner))
             }
             Some(record) => match &record.state {
@@ -1414,6 +1428,17 @@ impl Registry {
                 State::Ended { line, .. } => Ok(line.clone()),
             },
         }
+    }
+
+    /// The agent that started `id`, if the job is still on the books — running,
+    /// or one of the recently ended records [`Registry::finish`] keeps. `None`
+    /// for an id no job has. Read by `wait`'s refusal so a job a parent can see
+    /// in `status` is named by its owner instead of denied to exist.
+    pub fn owner_of(&self, id: JobId) -> Option<u64> {
+        self.jobs()
+            .into_iter()
+            .find(|record| record.id == id)
+            .map(|record| record.owner)
     }
 
     /// Stop every job one agent started, and every command it is running as a
@@ -1531,23 +1556,55 @@ impl Registry {
     ///
     /// The jobs `owner` should know about: what is running, and what recently
     /// ended. One line each with the window under it — read live from the
-    /// command while it runs, so `status` is never a stale copy.
+    /// command while it runs, so `status` is never a stale copy. The
+    /// single-owner shorthand for tests; `status` asks
+    /// [`Registry::status_with_children`] for a parent listing.
     ///
     /// `None` is "this owner has no jobs", which used to be the sentinel line
     /// `"no jobs"` that the caller compared with `!=` — a string that meant a
     /// count, and that any job whose own text happened to read `no jobs` would
     /// have collided with. Whether there are jobs is a value now.
+    #[cfg(test)]
     pub fn status_for(&self, owner: u64) -> Option<String> {
+        self.status_with_children(owner, &[])
+    }
+
+    /// [`Registry::status_for`] plus the live jobs of `children`, the caller's
+    /// direct children, owner-tagged and headline-only.
+    ///
+    /// The children's rows sit in the same `jobs` listing at column zero, not
+    /// indented under the `agents` section: they are jobs, so the listing's
+    /// digest counts them as jobs and a ` running` headline reads as running,
+    /// and an indented line would be mistaken for a tail of the row above. They
+    /// carry no output window — a window belongs to the job's owner to read,
+    /// and [`STATUS_WINDOW`] is one budget shared by the caller's own jobs —
+    /// and they are running-only: an ended child job is the child's own report
+    /// (the child is told about it), while `control stop` on its id still
+    /// answers the ending line if the record is still on the books.
+    ///
+    /// One shared budget, not a `status_for` per child: the per-job windows
+    /// are divided among the caller's own jobs only, and each child headline is
+    /// bounded by [`STATUS_COMMAND_COLUMNS`] like every other headline. `None`
+    /// when neither the caller nor any direct child has a listed job.
+    pub fn status_with_children(&self, owner: u64, children: &[u64]) -> Option<String> {
         let now = self.clock.now();
         let held = self.held();
-        let mine: Vec<Record> = self
-            .jobs()
-            .into_iter()
+        let records = self.jobs();
+        let mine: Vec<Record> = records
+            .iter()
             .filter(|record| record.owner == owner)
+            .cloned()
             .collect();
-        if mine.is_empty() {
+        let mut theirs: Vec<Record> = records
+            .into_iter()
+            .filter(|record| {
+                record.owner != owner && children.contains(&record.owner) && record.running()
+            })
+            .collect();
+        if mine.is_empty() && theirs.is_empty() {
             return None;
         }
+        theirs.sort_by_key(|record| record.id);
         let mut lines = Vec::new();
         // The windows share one budget: every job's headline — what the model
         // actually acts on — always fits, while `MAX_JOBS` running plus
@@ -1555,7 +1612,11 @@ impl Registry {
         // of tool result, past every other cap in the tree. A status is a list
         // to choose from, not a log to read, so a lone job still gets the whole
         // window it always did and sixteen get a slice each.
-        let per_job = (STATUS_WINDOW / mine.len()).min(JOB_TAIL);
+        let per_job = if mine.is_empty() {
+            0
+        } else {
+            (STATUS_WINDOW / mine.len()).min(JOB_TAIL)
+        };
         for record in mine {
             let (head, tail) = match &record.state {
                 State::Running(live) => {
@@ -1586,6 +1647,17 @@ impl Registry {
                     lines.push(format!("  {line}"));
                 }
             }
+        }
+        for record in theirs {
+            let holds = matches!(&held, Some((_, _, Some(job))) if *job == record.id);
+            lines.push(format!(
+                "{} running {}{} · agent #{} · {}",
+                record.id,
+                short_age(now.saturating_duration_since(record.started)),
+                if holds { " · holds the machine" } else { "" },
+                record.owner,
+                listed_command(&record.command)
+            ));
         }
         Some(lines.join("\n"))
     }
@@ -3528,5 +3600,136 @@ mod tests {
             .status_for(7)
             .expect("the finished job stays listed")
             .contains("could not end the command's process group"));
+    }
+
+    /// A parent's `status` lists its direct children's live jobs in the same
+    /// jobs section, owner-tagged and headline-only: an ended child job and a
+    /// grandchild's job are not listed, and a child's output window never
+    /// rides on the parent's `STATUS_WINDOW`.
+    #[test]
+    fn status_with_children_lists_a_direct_childs_live_jobs_only() {
+        let machine = Arc::new(
+            ScriptedMachine::new()
+                .runs(Script::hangs().says("child noise"))
+                .runs(Script::exits(0).says("finished"))
+                .runs(Script::hangs())
+                .runs(Script::hangs()),
+        );
+        let (registry, _events, _clock) = registry();
+        let (child_live, _child_live_rx) = launch(&registry, &machine, 1);
+        let (child_ended, child_ended_rx) = launch(&registry, &machine, 1);
+        assert!(matches!(
+            child_ended_rx.recv_timeout(JOB_WAIT),
+            Ok(AgentMsg::CommandDone { id, .. }) if id == child_ended
+        ));
+        let (grandchild_live, _grandchild_rx) = launch(&registry, &machine, 2);
+        let (own_live, _own_rx) = launch(&registry, &machine, 7);
+
+        let listing = registry
+            .status_with_children(7, &[1])
+            .expect("own and child jobs are listed");
+        assert!(
+            listing.contains(&format!("{own_live} running ")),
+            "{listing}"
+        );
+        assert!(
+            listing.contains(&format!("{child_live} running ")),
+            "{listing}"
+        );
+        assert!(
+            listing.contains(&format!("{child_live} running "))
+                && listing.contains(" · agent #1 · cargo build"),
+            "the child's headline is owner-tagged: {listing}"
+        );
+        assert!(
+            !listing.contains("child noise"),
+            "a child's job is headline-only: {listing}"
+        );
+        assert!(
+            !listing.contains(&child_ended.to_string()),
+            "an ended child job is the child's report, not the parent's listing: {listing}"
+        );
+        assert!(
+            !listing.contains(&grandchild_live.to_string()),
+            "a grandchild's job is not a direct child's: {listing}"
+        );
+        assert!(
+            !listing.lines().any(|line| line.starts_with("  ")),
+            "no indented tail belongs to a child's headline: {listing}"
+        );
+
+        // The same registry's single-owner listing still means what it always
+        // did: only the caller's own jobs.
+        let own_only = registry.status_for(7).expect("the own job is listed");
+        assert!(
+            own_only.contains(&format!("{own_live} running ")),
+            "{own_only}"
+        );
+        assert!(!own_only.contains(&child_live.to_string()), "{own_only}");
+        assert!(!own_only.contains(&child_ended.to_string()), "{own_only}");
+        registry.kill_all();
+    }
+
+    /// `stop_for` checks the owner against the caller's reach: a job of the
+    /// agent itself or a direct child may be stopped, a foreign owner keeps the
+    /// refusal, an unknown id keeps its sentence, and a child's ended job still
+    /// answers its ending line while the record is on the books.
+    #[test]
+    fn stop_for_reaches_a_direct_childs_job_and_answers_its_ending_line() {
+        let machine = Arc::new(
+            ScriptedMachine::new()
+                .runs(Script::hangs())
+                .runs(Script::hangs())
+                .runs(Script::exits(0).says("finished"))
+                .runs(Script::hangs()),
+        );
+        let (registry, _events, _clock) = registry();
+        let (own, _own_rx) = launch(&registry, &machine, 7);
+        let (child, _child_rx) = launch(&registry, &machine, 1);
+        let (child_ended, child_ended_rx) = launch(&registry, &machine, 1);
+        let ending = match child_ended_rx.recv_timeout(JOB_WAIT) {
+            Ok(AgentMsg::CommandDone { id, line, .. }) => {
+                assert_eq!(id, child_ended);
+                line
+            }
+            other => panic!("the child's ended job must report: {:?}", other.is_ok()),
+        };
+
+        let reach = |owner: u64| owner == 7 || owner == 1;
+        assert_eq!(
+            registry.stop_for(own, reach).unwrap(),
+            format!("stopping job {own}")
+        );
+        assert_eq!(
+            registry.stop_for(child, reach).unwrap(),
+            format!("stopping job {child}")
+        );
+        assert_eq!(
+            registry.stop_for(child_ended, reach).unwrap(),
+            ending,
+            "an ended child job is answered with the line its owner reads"
+        );
+        let foreign_owner = launch(&registry, &machine, 2).0;
+        assert_eq!(
+            registry.stop_for(foreign_owner, reach).unwrap_err(),
+            format!("job {foreign_owner} belongs to agent #2")
+        );
+        assert_eq!(
+            registry.stop_for(JobId(99), reach).unwrap_err(),
+            unknown_job(JobId(99))
+        );
+        registry.kill_all();
+    }
+
+    /// `owner_of` is what a parent's `wait` refusal reads to name the child
+    /// whose job it can see but not wait on.
+    #[test]
+    fn owner_of_names_the_record_owner_and_none_for_an_unknown_id() {
+        let machine = Arc::new(ScriptedMachine::new().runs(Script::hangs()));
+        let (registry, _events, _clock) = registry();
+        let (id, _rx) = launch(&registry, &machine, 1);
+        assert_eq!(registry.owner_of(id), Some(1));
+        assert_eq!(registry.owner_of(JobId(99)), None);
+        registry.kill_all();
     }
 }

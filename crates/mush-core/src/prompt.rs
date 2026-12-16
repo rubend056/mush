@@ -349,20 +349,22 @@ pub fn tool_schemas() -> Vec<Value> {
         ),
         tool(
             ToolName::Status,
-            "List your children and your jobs in one place: each child's state and branch, each \
-             job's state, age and command; \u{2709} marks a result you have not read. A listing, not a \
-             delivery \u{2014} wait hands results over.",
+            "List your children and your jobs in one place: each child's state and branch, each of \
+             your jobs' state, age and command, plus the live jobs a direct child started \
+             (owner-tagged \u{2014} a child's ended jobs are not listed); \u{2709} marks a result you \
+             have not read. A listing, not a delivery \u{2014} wait hands results over.",
             json!({ "type": "object", "properties": {} }),
         ),
         tool(
             ToolName::Control,
-            "Stop or message one thing you own: a child (`2`) or a job (`c2`), as status names it. \
-             `message` is agent-only \u{2014} it steers a child, resuming one at rest, and needs `text`. \
+            "Stop or message one thing you own: a child (`2`) or a job (`c2`, your own or a direct \
+             child's), as status names it. A Stop on a child cascades to its descendants. `message` \
+             is agent-only \u{2014} it steers a child, resuming one at rest, and needs `text`. \
              Stopping a child is not finishing: it keeps its context and work.",
             json!({
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "The target as status lists it: `2` for child agent #2, `c2` for job #c2." },
+                    "id": { "type": "string", "description": "The target as status lists it: `2` for child agent #2, `c2` for job #c2 (yours or a direct child's)." },
                     "action": { "type": "string", "enum": ["stop", "message"] },
                     "text": { "type": "string", "description": "The message, when action is message. Agent-only \u{2014} a job cannot be messaged." }
                 },
@@ -371,19 +373,21 @@ pub fn tool_schemas() -> Vec<Value> {
         ),
         tool(
             ToolName::Wait,
-            "Block until nothing you own is still running \u{2014} every child and every job \u{2014} then \
-             answer with one digest: a result you have not read comes in full, an already-read one as a \
-             line. With `on`, wait for that one thing only \u{2014} the rest keeps running \u{2014} though a \
-             result you have not read still ends the wait. A result nobody has read is handed over \
-             first, whatever the machine is doing; otherwise a subagent's wait also waits while another \
-             agent holds the machine, which is the road a refused command is retried by. Returns at \
-             once when you have nothing to wait for \u{2014} nothing of yours running \
-             or unread, and no other agent holding the machine; gives up after 10 minutes, naming what \
-             still runs; a message to you ends the wait early and says so.",
+            "Block until nothing you own is still running \u{2014} every child and every job of \
+             yours (a child's job is not waited on: status shows it and control stop ends it) \
+             \u{2014} then answer with one digest: a result you have not read comes in full, an \
+             already-read one as a line. With `on`, wait for that one thing only \u{2014} the rest \
+             keeps running \u{2014} though a result you have not read still ends the wait. A result \
+             nobody has read is handed over first, whatever the machine is doing; otherwise a \
+             subagent's wait also waits while another agent holds the machine, which is the road a \
+             refused command is retried by. Returns at once when you have nothing to wait for \
+             \u{2014} nothing of yours running or unread, and no other agent holding the machine; \
+             gives up after 10 minutes, naming what still runs; a message to you ends the wait \
+             early and says so.",
             json!({
                 "type": "object",
                 "properties": {
-                    "on": { "type": "string", "description": "Wait for this one thing only, named as status prints it: `2` for child agent #2, `c2` for job #c2; with `on` the machine lock is not waited for." }
+                    "on": { "type": "string", "description": "Wait for this one thing only, named as status prints it: `2` for child agent #2, `c2` for job #c2 you own; with `on` the machine lock is not waited for." }
                 }
             }),
         ),
