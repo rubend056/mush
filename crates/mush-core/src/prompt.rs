@@ -15,12 +15,13 @@ use serde_json::{json, Value};
 
 use crate::tools::ToolName;
 
-/// How to work, for every agent at every depth.
+/// How to work, for every agent at every depth. The one sentence only an
+/// isolated child reads is [`ISOLATED_RULE`], spliced into the first bullet by
+/// [`rules`]; every other word is shared by every prompt shape.
 const RULES: &str = "\
 Rules:\n\
 - Work inside the workspace: paths are workspace-relative (\"src/main.rs\", not an absolute \
-path), and a command runs with its cwd at the workspace root. Never touch paths outside the \
-workspace.\n\
+path), and a command runs with its cwd at the workspace root.{isolation}\n\
 - `read_file`, `list_files` and `search` read; `write_file` creates or replaces a whole file; \
 `edit_file` changes exact text in one. `run_command` is the shell, for everything else (git, \
 tests, builds).\n\
@@ -30,6 +31,19 @@ you, not the class you can imagine, and say what you did not build — scope is 
 know — and a benchmark or a sweep gets the time it needs without asking again.\n\
 - When you are done finish with a concise summary of what you did.
 - Don't forget to have fun :)";
+
+/// The one rule an isolated child reads and nobody else: its workspace is its
+/// own worktree, so reaching outside would mean the parent checkout or a
+/// sibling tree. The root and a shared-workspace child work in the human's own
+/// checkout and are not told it — the file tools' workspace confinement is a
+/// separate convention.
+const ISOLATED_RULE: &str = " Never touch paths outside the workspace.";
+
+/// The rules for an agent: [`RULES`] with [`ISOLATED_RULE`] filled in for an
+/// isolated child and left empty for the root or a shared-workspace child.
+fn rules(isolated: bool) -> String {
+    RULES.replace("{isolation}", if isolated { ISOLATED_RULE } else { "" })
+}
 
 /// What is true of the machine for every agent, root or leaf.
 const MACHINE: &str = "\
@@ -119,11 +133,12 @@ pub fn system_prompt(root: &str) -> String {
          \n\
          {ROOT_ROLE}\n\
          \n\
-         {RULES}\n\
+         {rules}\n\
          \n\
          {DELEGATION}\n\
          \n\
-         {MACHINE}"
+         {MACHINE}",
+        rules = rules(false)
     )
 }
 
@@ -136,6 +151,10 @@ pub fn system_prompt(root: &str) -> String {
 /// one mistake the sentence exists to prevent is a `cd` to some *other*
 /// checkout — usually the parent's, named in the brief — which lands the work
 /// outside the branch this agent is here to fill (finding H32).
+/// `isolated` also decides who reads [`ISOLATED_RULE`]: an isolated child's
+/// workspace is its own worktree, so only it is told never to touch paths
+/// outside; a shared-workspace child works in the human's own checkout and is
+/// not.
 /// `delegates` is whether this agent gets the orchestration tools (depth below
 /// `MAX_DEPTH`): the policy reads exactly when the tools are there (audit row
 /// 6).
@@ -164,9 +183,10 @@ pub fn subagent_prompt(root: &str, depth: usize, isolated: bool, delegates: bool
          \n\
          {workspace}\n\
          \n\
-         {RULES}{policy}\n\
+         {rules}{policy}\n\
          \n\
-         {MACHINE}"
+         {MACHINE}",
+        rules = rules(isolated)
     )
 }
 
@@ -807,7 +827,7 @@ mod tests {
         assert!(!prompt.contains("port the parser"));
         // Subagents get the same workspace rules as the root, from one block.
         assert!(prompt.contains("Rules:"));
-        assert!(prompt.contains(RULES));
+        assert!(prompt.contains(&rules(false)));
         assert!(prompt.contains("`/tmp/x`"));
     }
 
@@ -904,11 +924,57 @@ mod tests {
         );
     }
 
+    /// Only an isolated child's workspace is a worktree of its own branch, so
+    /// reaching outside it would mean the parent checkout or a sibling tree:
+    /// the never-touch sentence is its rule alone. The root and a
+    /// shared-workspace child work in the human's own checkout and must not be
+    /// told it; the rest of the workspace bullet is everyone's, from the one
+    /// shared block, and the isolated rules are the shared ones plus that one
+    /// sentence.
+    #[test]
+    fn only_an_isolated_subagent_is_told_never_to_touch_outside_paths() {
+        let isolated = subagent_prompt("/tmp/wt/3", 1, true, false);
+        assert!(
+            isolated.contains("Never touch paths outside the workspace."),
+            "{isolated}"
+        );
+        for prompt in [
+            system_prompt("/tmp/ws"),
+            subagent_prompt("/tmp/ws", 1, false, true),
+            subagent_prompt("/tmp/ws", 3, false, false),
+        ] {
+            assert!(
+                !prompt.contains("Never touch paths outside the workspace."),
+                "only an isolated child reads the never-touch rule: {prompt}"
+            );
+            assert!(
+                prompt.contains(
+                    "Work inside the workspace: paths are workspace-relative \
+                     (\"src/main.rs\", not an absolute path), and a command runs with its cwd \
+                     at the workspace root."
+                ),
+                "the shared workspace bullet reaches everyone: {prompt}"
+            );
+        }
+        assert_eq!(
+            rules(true).replacen(ISOLATED_RULE, "", 1),
+            rules(false),
+            "the isolated rules differ from the shared ones by that sentence alone"
+        );
+        assert_eq!(
+            rules(false).matches("Never touch").count(),
+            0,
+            "the shared block does not carry the sentence"
+        );
+    }
+
     /// Every tool already runs in the workspace with its cwd at the root, so
     /// paths are workspace-relative and nothing invites an absolute one. The
     /// rule lives in the shared prompt block and is not restated in
     /// `run_command`'s schema: one home, so the two cannot drift (the schema
-    /// says what the call is, the prompt how to work).
+    /// says what the call is, the prompt how to work). The never-touch sentence
+    /// is the isolated child's alone
+    /// (`only_an_isolated_subagent_is_told_never_to_touch_outside_paths`).
     #[test]
     fn the_prompts_keep_commands_in_the_workspace_root() {
         for prompt in [
@@ -919,7 +985,6 @@ mod tests {
             let lower = prompt.to_lowercase();
             assert!(lower.contains("workspace-relative"), "{prompt}");
             assert!(lower.contains("cwd at the workspace root"), "{prompt}");
-            assert!(lower.contains("never touch paths outside"), "{prompt}");
             assert!(
                 !lower.contains("bounded number of turns") && !lower.contains("turn budget"),
                 "no turn budget exists to size a brief against: {prompt}"

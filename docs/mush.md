@@ -132,9 +132,14 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   name for a different reason: a name it cannot hand back as itself — bytes that
   are not UTF-8, a line break, ends the tools' own trim would move — is left out
   of a listing or a search and counted instead, because a path the model cannot
-  pass back to `read_file` is a dead end. The prompt says all of it in one place
-  (`RULES`); the guard is `mush_core::whole_disk::refusal`, asked by
-  `Shell::spawn` in `crates/mush/src/machine.rs`.
+  pass back to `read_file` is a dead end. "Never touch paths outside the
+  workspace." is the isolated child's rule alone: its workspace is its own
+  worktree, so reaching outside would mean the parent checkout or a sibling
+  tree, while the root and a shared-workspace subagent work in the human's own
+  checkout and are not told it. The prompt says all of it in one place
+  (`RULES`, with `ISOLATED_RULE` spliced in only for an isolated child); the
+  guard is `mush_core::whole_disk::refusal`, asked by `Shell::spawn` in
+  `crates/mush/src/machine.rs`.
 - **Edits are exact.** `edit_file` refuses if an `old_string` is missing or
   appears more than once, so an edit can never hit the wrong occurrence.
 - **Every big-text result is capped; inputs are not.** One cap bounds every
@@ -186,9 +191,12 @@ machine is like, §5.6). A subagent gets the same blocks without `ROOT_ROLE` (a
 child is handed a brief rather than a role, and it does not talk to the human),
 and its brief travels as the first user message, mirroring the root's
 system + user shape; the UI shows that brief as the child's first message. A leaf
-at the depth bound has no `spawn_agent`, so it is not told how to use it. The
-prompt is kept small on purpose: every word of it is paid for on every request of
-every turn.
+at the depth bound has no `spawn_agent`, so it is not told how to use it. One
+sentence in `RULES` is the isolated child's alone — "Never touch paths outside
+the workspace." — because only its workspace is a worktree of its own; the root
+and a shared-workspace subagent work in the human's checkout and do not read
+it. The prompt is kept small on purpose: every word of it is paid for on every
+request of every turn.
 
 ### Tools
 
