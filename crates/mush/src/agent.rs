@@ -6478,11 +6478,14 @@ fn read_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<ToolOutp
     // *outline* is the answer instead: the same header the `outline` tool
     // prints, the rows, and a line naming the `offset`/`limit` range that reads
     // on. Never instead of nothing, though — a file the rule finds no
-    // declarations in (a markdown note, a config, a data file) keeps the
-    // head-plus-trailer behaviour, because losing the ability to see a prose
-    // file at all would be the worse trade. And a *bounded* read — `offset` or
-    // `limit` sent, however wide — is untouched: the model stated the window it
-    // wanted, and the window road answers it exactly as it always has.
+    // declarations in (a prose-only note with no headings, a config with no
+    // tables, a data file) keeps the head-plus-trailer behaviour, because
+    // losing the ability to see a prose file at all would be the worse trade.
+    // A long Markdown file *with* headings now answers with its heading
+    // outline, because the document table reads `.md` as headings rather than
+    // code declarations. And a *bounded* read — `offset` or `limit` sent,
+    // however wide — is untouched: the model stated the window it wanted, and
+    // the window road answers it exactly as it always has.
     //
     // The road line is part of the answer for the loop guard's sake: `count_round`
     // counts *identical* calls, so a model that repeats this exact call is
@@ -6539,10 +6542,11 @@ fn unbounded_read_lead(path: &str) -> String {
 /// The tool exists so a model can spend a screen on a file's shape instead of a
 /// window on its text. The answer says what it is on its own first line
 /// ([`mush_core::outline::Outline::header`]): a textual sketch across many
-/// languages and not a compiler's answer, so the model can price what it is
-/// reading. It takes no lock and runs no process, like every file tool, which
-/// is what makes it the sketch that still works while another sibling holds
-/// the machine.
+/// languages and not a compiler's answer for code, or the document kind's own
+/// confession for Markdown, TOML, Makefiles and CSS — so the model can price
+/// what it is reading. It takes no lock and runs no process, like every file
+/// tool, which is what makes it the sketch that still works while another
+/// sibling holds the machine.
 ///
 /// The result is capped but never gutted: [`mush_core::outline::Outline::render`]
 /// reserves the room its own closing notes need before it spends the rest on
@@ -8532,10 +8536,10 @@ fn read_reading(ok: Option<&str>) -> (Option<CallOutcome>, Option<Measure>) {
 /// outline's answer is a sketch of a file, and the sketch's bytes would weigh
 /// the answer rather than the file; the count is its own measure. `no defs` is
 /// the none-verdict a miss wears for the sentence a file with nothing to sketch
-/// answers with. That sentence is an `Ok` result and not a refusal (a markdown
-/// file is a normal file), so the digest must not paint it as one; mush's own
-/// header instead of the model's prose is what makes the reading trustworthy,
-/// and the header is written in this file.
+/// answers with. That sentence is an `Ok` result and not a refusal (a
+/// prose-only note is a normal file), so the digest must not paint it as one;
+/// mush's own header instead of the model's prose is what makes the reading
+/// trustworthy, and the header is written in this file.
 ///
 /// The header's line count is not repeated in the details
 /// ([`CallFacts::details`]'s rule): the unfolded view paints the payload, whose
@@ -10024,8 +10028,8 @@ mod tests {
     fn an_outline_with_nothing_to_sketch_is_not_a_failure() {
         let root = Path::new("/w");
         for result in [
-            "NOTES.md — 2 lines; no definitions (textual, many languages, best-effort — not a \
-             compiler's answer); read_file shows the text",
+            "NOTES.md — 2 lines; no definitions (textual, Markdown headings, best-effort — not \
+             a parser's answer); read_file shows the text",
             "empty.rs is empty — there are no definitions to outline",
         ] {
             let facts = digest(
@@ -14807,7 +14811,8 @@ mod tests {
     }
 
     /// `outline` through the tool's own door: the header says what the answer
-    /// is (a textual sketch across many languages and not a compiler's), the rows are the
+    /// is (a textual sketch across many languages and not a compiler's for
+    /// code, a document kind's own confession for Markdown), the rows are the
     /// declarations' lines with their numbers, and a file with nothing to
     /// sketch answers with a sentence that still names `read_file`.
     #[test]
@@ -14837,12 +14842,20 @@ mod tests {
              compiler's answer)\n\n  2  pub fn a() {}\n  4  struct B;"
         );
 
+        // A Markdown file outlines its heading, not the word `prose`; a
+        // prose-only Markdown file has no definitions and says so in
+        // Markdown's own confession.
         fs::write(actor.ws.root().join("NOTES.md"), "# Notes\nprose.\n").unwrap();
-        let prose = call("NOTES.md").unwrap();
         assert_eq!(
-            prose,
-            "NOTES.md — 2 lines; no definitions (textual, many languages, best-effort — not a \
-             compiler's answer); read_file shows the text"
+            call("NOTES.md").unwrap(),
+            "NOTES.md — 2 lines; 1 definition (textual, Markdown headings, best-effort — not a \
+             parser's answer)\n\n  1  # Notes"
+        );
+        fs::write(actor.ws.root().join("PLAIN.md"), "Just prose.\n").unwrap();
+        assert_eq!(
+            call("PLAIN.md").unwrap(),
+            "PLAIN.md — 1 line; no definitions (textual, Markdown headings, best-effort — not a \
+             parser's answer); read_file shows the text"
         );
         let _ = fs::remove_dir_all(actor.ws.root());
     }
@@ -14935,6 +14948,118 @@ mod tests {
              answer rather than the file"
         );
         assert!(facts.details.is_empty(), "{:?}", facts.details);
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// The same fallback over a document file: a long Markdown note now answers
+    /// with its *heading* outline, because `.md` is dispatched to the document
+    /// table, and the app's digest reads it as an outline answer with the
+    /// header's own count (`N defs`). The prose-only note still keeps the
+    /// head-plus-trailer behaviour — the fallback only replaces text with a
+    /// sketch that exists.
+    #[test]
+    fn an_unbounded_read_of_a_cut_markdown_file_answers_with_its_heading_outline() {
+        let (actor, _mailbox) = test_actor("read-markdown-outline-fallback");
+        let body: String = (1..=300)
+            .map(|n| format!("# Section {n}\n\nprose filler line {n}\n\n"))
+            .collect();
+        fs::write(actor.ws.root().join("notes.md"), &body).unwrap();
+        let mut state = ActorState {
+            turn_room: Some(2_000),
+            ..ActorState::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let answered = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::ReadFile,
+            &json!({"path": "notes.md"}),
+            &cancel,
+        )
+        .unwrap();
+        let text: &str = &answered;
+        assert!(
+            text.starts_with(
+                "notes.md — 1,200 lines; 300 definitions (textual, Markdown headings, \
+                 best-effort — not a parser's answer)"
+            ),
+            "the Markdown header, with its own confession: {text}"
+        );
+        assert!(
+            text.contains(
+                "the unbounded read of `notes.md` was cut at the result cap, so the file's \
+                 text was not shown"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("  1  # Section 1"), "{text}");
+        assert!(
+            !text.contains("prose filler"),
+            "the file's prose was not shown: {text}"
+        );
+        assert!(
+            text.contains("[mush: only the first "),
+            "the cut is said: {text}"
+        );
+
+        // The read's digest reads it as an outline answer with the header's own
+        // count, exactly as it reads an `outline` tool result.
+        let facts = digest(
+            ToolName::ReadFile,
+            &json!({"path": "notes.md"}),
+            Some(text),
+            actor.ws.root(),
+        );
+        assert_eq!(
+            facts.outcome,
+            Some(CallOutcome {
+                text: "outline".to_string(),
+                tone: Tone::Ok,
+            }),
+            "the digest reads the document answer as an outline, not as text"
+        );
+        assert_eq!(
+            facts.measure,
+            Some(Measure {
+                count: Some("300 defs".to_string()),
+                size: None,
+            }),
+            "the count is the header's own, whatever the kind's noun is in prose"
+        );
+        // The `outline` tool's own door reads the same header the same way.
+        let direct = digest(
+            ToolName::Outline,
+            &json!({"path": "notes.md"}),
+            Some(text),
+            actor.ws.root(),
+        );
+        assert_eq!(direct.outcome, None);
+        assert_eq!(
+            direct.measure,
+            Some(Measure {
+                count: Some("300 defs".to_string()),
+                size: None,
+            })
+        );
+
+        // A prose-only note past the cap has no definitions to sketch, so the
+        // window's head and trailer stay the answer.
+        let prose: String = "just prose, no headings at all\n".repeat(300);
+        fs::write(actor.ws.root().join("prose.md"), &prose).unwrap();
+        let window = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::ReadFile,
+            &json!({"path": "prose.md"}),
+            &cancel,
+        )
+        .unwrap();
+        assert!(
+            window.starts_with("just prose, no headings at all"),
+            "{window}"
+        );
+        assert!(window.contains("[mush: lines 1–"), "{window}");
+        assert!(!window.contains("not a parser's answer"), "{window}");
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
