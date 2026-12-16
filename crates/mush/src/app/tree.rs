@@ -1280,6 +1280,20 @@ impl AgentTree {
             .get(&id)
             .map(|tx| tx.send(AgentMsg::Stop(Stop::Human)).is_ok())
             .unwrap_or(false);
+        // The UI is the one holder of the whole ancestry, so the human's Stop
+        // reaches every descendant too — including across a parked or cut-off
+        // edge the actor-side cascade cannot cross. Each descendant gets the
+        // human's own Stop on its mailbox and its in-flight model call's flag
+        // flipped; a send into a dead mailbox is ignored (a cascade never
+        // revives anyone, and the rows keep the phase they had).
+        for descendant in self.descendants(id) {
+            if let Some(flag) = self.agent_cancel.get(&descendant) {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(tx) = self.agent_tx.get(&descendant) {
+                let _ = tx.send(AgentMsg::Stop(Stop::Human));
+            }
+        }
         let mut cut_off = false;
         if let Some(node) = self.node_mut(id) {
             if node.phase.is_busy() {
@@ -1300,6 +1314,34 @@ impl AgentTree {
             // were: a Stop is not news about an agent that was not working.
         }
         cut_off
+    }
+
+    /// Every agent below `id` in the tree, at any depth, in spawn order: the
+    /// descendants a human's Stop on `id` must also reach. Walks the painted
+    /// parent links, so a row hanging under its nearest surviving ancestor
+    /// counts as below it even when the stored chain runs through a forgotten
+    /// node.
+    fn descendants(&self, id: AgentId) -> Vec<AgentId> {
+        let mut below = Vec::new();
+        for node in &self.agents {
+            if node.id == id {
+                continue;
+            }
+            let mut above = self.painted_parent(node);
+            while let Some(ancestor) = above {
+                if ancestor == id {
+                    below.push(node.id);
+                    break;
+                }
+                if ancestor == AgentId::ROOT {
+                    break;
+                }
+                above = self
+                    .node(ancestor)
+                    .and_then(|node| self.painted_parent(node));
+            }
+        }
+        below
     }
 
     /// Retire `⊘` marks whose acknowledgement will never arrive, so a row
@@ -3732,5 +3774,73 @@ mod tests {
             "and its owner's row wears ⚙1"
         );
         tree.jobs.kill_all();
+    }
+
+    /// The human's `c` key reaches the whole subtree: the addressed row and
+    /// every descendant through the tree's parent links, each with the human's
+    /// own Stop. A sibling is untouched, a dead mailbox is ignored, and the
+    /// in-flight flags of descendants are flipped too.
+    #[test]
+    fn c_on_a_row_cascades_to_every_descendant_in_the_tree() {
+        let mut tree = AgentTree::bare();
+        let child_rx = spawn(&mut tree, 1, AgentId::ROOT.0, 1);
+        let grandchild_rx = spawn(&mut tree, 2, 1, 2);
+        let sibling_rx = spawn(&mut tree, 3, AgentId::ROOT.0, 1);
+        let (dead_tx, dead_rx) = crossbeam_channel::unbounded::<AgentMsg>();
+        drop(dead_rx);
+        tree.insert(Spawn {
+            id: AgentId(4),
+            parent: AgentId(1),
+            brief: "#4".to_string(),
+            depth: 2,
+            branch: None,
+            fork: None,
+            cmd: dead_tx,
+        });
+        let flag = Arc::new(AtomicBool::new(false));
+        tree.agent_cancel.insert(AgentId(2), flag.clone());
+
+        assert!(
+            !tree.cancel_requested(AgentId(1)),
+            "the addressed mailbox is live, and a dead descendant is ignored"
+        );
+        assert!(matches!(
+            child_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Human))
+        ));
+        assert!(matches!(
+            grandchild_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Human))
+        ));
+        assert!(matches!(
+            grandchild_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+        assert!(
+            matches!(
+                sibling_rx.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ),
+            "a sibling is not below the addressed row"
+        );
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "the descendant's run flag is flipped"
+        );
+
+        // The root reaches every row below it as well.
+        assert!(!tree.cancel_requested(AgentId::ROOT));
+        assert!(matches!(
+            sibling_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Human))
+        ));
+        assert!(matches!(
+            child_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Human))
+        ));
+        assert!(matches!(
+            grandchild_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Human))
+        ));
     }
 }

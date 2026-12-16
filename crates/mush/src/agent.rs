@@ -220,10 +220,12 @@ const CANCELLED: &str = "cancelled";
 
 /// Who or what ended a run that a stop cut short.
 ///
-/// Three roads set the same cancel flag, and the parent reading `#30 stopped:`
-/// has to be able to tell them apart, because they mean three different things
+/// Four roads set the same cancel flag, and the parent reading `#30 stopped:`
+/// has to be able to tell them apart, because they mean four different things
 /// to it: the human's own key is an intervention it did not ask for, its own
-/// `control stop` is a decision it has already made, and mush reclaiming the
+/// `control stop` is a decision it has already made, a stop forwarded down
+/// from an ancestor that was stopped is the cascade answering for a hand it
+/// cannot name at every level ([`Stop::Cascaded`]), and mush reclaiming the
 /// actor's thread (a park, `Ctrl-N`) is bookkeeping — that run did not *end*,
 /// its thread was taken away, and nothing about it is news.
 ///
@@ -232,13 +234,19 @@ const CANCELLED: &str = "cancelled";
 /// stop is the human's doing. The human's own words, watching a root miss two
 /// children it was depending on: "even if a parent is depending on that child
 /// for information — which they usually are — it SHOULD be news". It is now,
-/// and the line says which hand did it; a park still is not.
+/// and the line says which hand did it; a park and a cascade still are not.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Stop {
     /// The human stopped it: `Ctrl-C` in the tree.
     Human,
     /// The agent's own parent stopped it: `control stop`.
     Parent,
+    /// A stop forwarded from an ancestor that was itself stopped: the cascade
+    /// reached this run, not a hand aimed at it. Not news — the ancestor that
+    /// forwarded it is stopping too, so waking it for the report would pay for
+    /// a fresh model run just to read its own cascade — and the words say what
+    /// attribution the child can honestly give.
+    Cascaded,
     /// Mush ended the run itself: `App::park_history` reclaimed the thread, or
     /// the whole tree is going away (`Ctrl-N`). Not an ending, and not news.
     Reclaimed,
@@ -257,6 +265,10 @@ impl Stop {
         match self {
             Stop::Human => "the human stopped the run before it finished, so no result is coming",
             Stop::Parent => "you stopped the run before it finished, so no result is coming",
+            Stop::Cascaded => {
+                "a stop aimed at an ancestor stopped the run before it finished, \
+                 so no result is coming"
+            }
             Stop::Reclaimed => {
                 "mush reclaimed its thread while the run was in flight — it is parked, not ended"
             }
@@ -697,9 +709,12 @@ impl Outcome {
     /// mush's own bookkeeping: `App::park_history` reclaims a thread the window
     /// is not using, the agent is at rest and resumable, and the run it was
     /// holding was not lost — waking a parent for that would be waking it for
-    /// memory management.
+    /// memory management. A cascade is the other: its report is answering a
+    /// stop the recipient itself is part of, and every stopped child waking its
+    /// just-stopped parent would turn one keypress into a storm of paid runs
+    /// that each only read `#N stopped…`.
     fn is_news(&self) -> bool {
-        !matches!(self, Outcome::Stopped(Stop::Reclaimed))
+        !matches!(self, Outcome::Stopped(Stop::Reclaimed | Stop::Cascaded))
     }
 
     /// A bounded rendering of this outcome for a *listing* (`status`):
@@ -1317,6 +1332,13 @@ struct ActorState {
     /// the run can end before the message is drained, which is the one road that
     /// reaches the flag alone, and the one road that is the human's.
     stop: Option<Stop>,
+    /// The last run this actor finished was ended by a stop. A child's
+    /// `Stopped` report arriving while this flag is set is the subtree's own
+    /// cascade echo (the UI sends the human's Stop to every descendant
+    /// directly, and the actor forwards it too), so it must not wake this
+    /// just-stopped parent into a fresh run to read `#N stopped…`; cleared when
+    /// the next run starts.
+    stopped: bool,
     /// How many identical rounds the previous run repeated before the loop
     /// guard stopped it. The next run opens by saying so, so a nudge can
     /// resume the agent instead of repeating the call that stopped it
@@ -2339,6 +2361,7 @@ fn actor_body(actor: Actor, mut transcript: Vec<Message>, start_immediately: boo
             }),
             Err(error) => Outcome::Failed(error),
         };
+        state.stopped = matches!(outcome, Outcome::Stopped(_));
         // An isolated agent's branch *is* the deliverable — the thing a human
         // lands with git — so its work is committed here instead
         // of being left as untracked files in the worktree. Before the parent is
@@ -2511,6 +2534,7 @@ fn wait_for_work(
 /// else starts a run the human has not asked to stop, even if an earlier Stop
 /// was folded away while the actor was idle: that one cancelled nothing.
 fn run_cancel(state: &mut ActorState) -> Arc<AtomicBool> {
+    state.stopped = false;
     Arc::new(AtomicBool::new(std::mem::take(&mut state.stop_requested)))
 }
 
@@ -2619,6 +2643,46 @@ enum Fold {
     End,
 }
 
+/// Stop the work this actor has in flight and hand the stop down to every
+/// child it owns.
+///
+/// `cancel` is the run's cancellation flag when a run is in flight (`None` at
+/// rest, where there is nothing to cancel and no cause to record). `whose` is
+/// the cause this actor's own ending reports — preserved as it arrived, never
+/// rewritten to `Parent` — while every forwarded Stop travels as
+/// [`Stop::Cascaded`]: the child's line says a stop aimed at an ancestor
+/// stopped it, and is not news, so the report cannot wake the ancestor that is
+/// stopping too.
+///
+/// The actor-side cascade crosses live actor edges only: a parked or cut-off
+/// child has no actor to hear the Stop, and a cascade never hands a command to
+/// the UI to revive one (that is [`stop_agent`]'s road for a direct
+/// `control stop`). The send is therefore ignored on failure. `Reclaimed` is
+/// mush's own bookkeeping, not a message, and is never forwarded.
+fn stop_work(actor: &Actor, state: &mut ActorState, whose: Stop, cancel: Option<&AtomicBool>) {
+    if let Some(cancel) = cancel {
+        cancel.store(true, Ordering::SeqCst);
+        // The hand that asked travels with the cancellation: the outcome the
+        // parent is told has to name it ([`Stop`]). A direct `Human`/`Parent`
+        // cause outranks a forwarded `Cascaded` echo when both reach one run —
+        // Ctrl-X and the UI's `c` key send the human's own Stop to every
+        // descendant while the ancestor's actor forwards its cascade too — so
+        // the actor the human aimed at keeps the human's words.
+        let direct = matches!(whose, Stop::Human | Stop::Parent);
+        if direct || !matches!(state.stop, Some(Stop::Human | Stop::Parent)) {
+            state.stop = Some(whose);
+        }
+    }
+    // A Stop means "stop the work in flight", and a job is work in flight:
+    // whatever this agent started keeps running otherwise.
+    actor.ctx.registry.kill_owned(actor.id);
+    if whose != Stop::Reclaimed {
+        for child in state.children.values() {
+            let _ = child.send(AgentMsg::Stop(Stop::Cascaded));
+        }
+    }
+}
+
 /// Fold one mailbox command into the actor's transcript.
 fn absorb(
     actor: &Actor,
@@ -2628,12 +2692,13 @@ fn absorb(
 ) -> Fold {
     match command {
         // An idle agent has nothing to cancel — but it may still own a job,
-        // and a Stop aimed at an agent means "stop the work in flight". It
-        // records no cause: nothing is running, and a stop that labels a run
-        // which has not started yet would name the wrong hand at the next
-        // cancellation.
-        AgentMsg::Stop(_) => {
-            actor.ctx.registry.kill_owned(actor.id);
+        // and a Stop aimed at an agent means "stop the work in flight". The
+        // cascade leaves this actor for its children even at rest (a napping
+        // parent whose child still runs is the ordinary shape). It records no
+        // cause: nothing is running, and a stop that labels a run which has
+        // not started yet would name the wrong hand at the next cancellation.
+        AgentMsg::Stop(whose) => {
+            stop_work(actor, state, whose, None);
             Fold::Idle
         }
         AgentMsg::Shutdown => {
@@ -2776,6 +2841,12 @@ fn absorb(
             // completion counts as delivered because the model is about to
             // read it in this very run.
             let news = outcome.is_news();
+            // A stopped report arriving at an actor whose own run just ended
+            // stopped is the subtree's cascade echo, not news to wake it for:
+            // one keypress must not spend a fresh model run on each child's
+            // `#N stopped…`. A direct `Human`/`Parent` stop is still news to a
+            // parent that was not itself just stopped (the tests pin that).
+            let news = news && !(state.stopped && matches!(outcome, Outcome::Stopped(_)));
             let (line, fresh) = state.record_child(id, run, outcome);
             // A run the model has already read is not news however often it is
             // reported: folding it here would hand the model a line it has
@@ -4378,15 +4449,7 @@ fn compact_now(actor: &Actor, state: &mut ActorState, transcript: &mut Vec<Messa
 fn drain_signals(actor: &Actor, cancel: &AtomicBool, state: &mut ActorState) {
     for command in actor.rx.try_iter() {
         match command {
-            AgentMsg::Stop(whose) => {
-                cancel.store(true, Ordering::SeqCst);
-                // The hand that asked travels with the cancellation: the
-                // outcome the parent is told has to name it ([`Stop`]).
-                state.stop = Some(whose);
-                // A Stop means "stop the work in flight", and a job is work in
-                // flight: whatever this agent started keeps running otherwise.
-                actor.ctx.registry.kill_owned(actor.id);
-            }
+            AgentMsg::Stop(whose) => stop_work(actor, state, whose, Some(cancel)),
             AgentMsg::Shutdown => {
                 cancel.store(true, Ordering::SeqCst);
                 state.shutdown = true;
@@ -4490,11 +4553,7 @@ fn drain_mailbox(
             // is for an actor that has none (see `absorb`); mid-run, the
             // transcript this actor owns is the newer one.
             AgentMsg::Compact(_) => state.compact_requested = true,
-            AgentMsg::Stop(whose) => {
-                cancel.store(true, Ordering::SeqCst);
-                state.stop = Some(whose);
-                actor.ctx.registry.kill_owned(actor.id);
-            }
+            AgentMsg::Stop(whose) => stop_work(actor, state, whose, Some(cancel)),
             AgentMsg::Shutdown => {
                 // Cancel now, and remember: the run ends, and so does the actor.
                 cancel.store(true, Ordering::SeqCst);
@@ -5556,12 +5615,14 @@ fn machine_free(held: &jobs::Held) -> String {
 }
 
 /// What a wait says when the hold outlasts it. The timeout is not a lost wait:
-/// the holder is named, and the one move that can end *that* hold is named with
-/// it. A child of this agent is the one holder `control` reaches — its own
-/// `stop` lands as `kill_owned`, which kills the job holding the lock — so the
-/// sentence says so; a sibling's or a parent's hold is ended by nobody this
-/// agent can call, and then the two remaining moves are work without the shell
-/// or an honest end to the run.
+/// the holder is named, and the moves that can end *that* hold are named with
+/// it. A direct child of this agent is the one holder `control` reaches by id
+/// — its own `stop` lands as `kill_owned`, which kills the job holding the
+/// lock — and a descendant's hold is ended by stopping the child it descends
+/// from (the Stop cascades, and the descendant's own `kill_owned` releases the
+/// machine); a sibling's or a parent's hold is ended by nobody this agent can
+/// call, and then the two remaining moves are work without the shell or an
+/// honest end to the run.
 fn machine_timed_out(held: &jobs::Held, mine: bool) -> String {
     let move_left = if mine {
         format!(
@@ -5574,9 +5635,13 @@ fn machine_timed_out(held: &jobs::Held, mine: bool) -> String {
         // against a job's four hours), so a sentence that named only "do other
         // work" and "give up" would send the model away from the road the
         // refusal just named — and the loop guard lets a repeated wait through
-        // for exactly this reason ([`count_round`]).
-        "nothing you can call ends it — wait again (a hold can outlive many waits), or do work that \
-         needs no shell, or finish this run and say you are blocked"
+        // for exactly this reason ([`count_round`]). The holder may also be a
+        // descendant the parent's books do not name directly; the cascade from
+        // stopping its child ends that hold too, so the sentence names the
+        // road without claiming to know the ancestry the books do not hold.
+        "if the holder is your child, or below one, `control stop` on that child ends it; \
+         otherwise wait again (a hold can outlive many waits), or do work that needs no shell, \
+         or finish this run and say you are blocked"
             .to_string()
     };
     format!(
@@ -5634,6 +5699,10 @@ fn wait_tool(actor: &Actor, state: &mut ActorState, cancel: &AtomicBool) -> Resu
     // digest is the answer — but a read job is not: its line is delivered once
     // and never recapped ([`wait_digest`]), so counting it here would answer a
     // wait with the recap instead of the truth that nothing is left.
+    // A child's job is not this call's business either: `wait` covers what the
+    // agent owns, so a parent with nothing of its own can answer "nothing to
+    // wait for" while a direct child's job runs — acceptable, since `status`
+    // shows that job and `control stop` ends it.
     let owned = !state.children.is_empty()
         || !state.running_jobs.is_empty()
         || state
@@ -5788,7 +5857,7 @@ fn wait_on_tool(
     target: Target,
 ) -> Result<String, String> {
     if !target.owned(state) {
-        return Err(target.unknown());
+        return Err(wait_refusal(actor, state, &target));
     }
     let label = target.label();
     let clock = actor.ctx.clock.as_ref();
@@ -5947,7 +6016,11 @@ fn wait_digest(actor: &Actor, state: &mut ActorState, fresh_only: bool) -> Vec<S
 /// asked for (finding A11). The cut is `truncate_for_model`'s, so a cut listing
 /// says what it kept and how to ask narrower.
 fn status_tool(actor: &Actor, state: &ActorState) -> Result<String, String> {
-    let jobs = actor.ctx.registry.status_for(actor.id);
+    // Direct children's live jobs are listed too, in the same jobs section,
+    // owner-tagged to the headline and sharing the one status budget with the
+    // agent's own jobs ([`jobs::Registry::status_with_children`]).
+    let children: Vec<u64> = state.children.keys().copied().collect();
+    let jobs = actor.ctx.registry.status_with_children(actor.id, &children);
     let mut sections = Vec::new();
     if !state.children.is_empty() {
         sections.push(format!("agents:\n{}", child_listing(state)));
@@ -6020,7 +6093,14 @@ fn control_tool(actor: &Actor, state: &mut ActorState, args: &Value) -> Result<S
     let action = tools::arg_string(args, "action")?;
     match parse_target(&target)? {
         Target::Job(id) => match action.as_str() {
-            "stop" => actor.ctx.registry.stop(actor.id, id),
+            // `control stop` reaches the agent's own jobs and its direct
+            // children's (a grandchild's job is reached through its parent's
+            // cascade on `control stop #child`). The registry owns the
+            // foreign-owner refusal; the reach is the books' `children` map,
+            // with no second book to keep in step.
+            "stop" => actor.ctx.registry.stop_for(id, |owner| {
+                owner == actor.id || state.children.contains_key(&owner)
+            }),
             other => Err(format!(
                 "unknown action `{other}` for a job ({id}) — a job can only be stopped"
             )),
@@ -6116,6 +6196,31 @@ fn wait_target(args: &Value) -> Result<Option<Target>, String> {
             "`on` must be one target as status names it (`2` a child, `c2` a job); got {other}"
         )),
     }
+}
+
+/// The refusal for a `wait({on})` target this agent owns nothing under. A
+/// direct child's job is the one shape a parent sees in `status` but may not
+/// wait on: `no such job` would deny a job the listing names, so the sentence
+/// names its owner and the call that does stop it. A foreign job's owner is
+/// still named, without that road, because `control stop` does not reach it
+/// either; a job no record has, and a child id, keep the sentence `control`
+/// gives ([`Target::unknown`]).
+fn wait_refusal(actor: &Actor, state: &ActorState, target: &Target) -> String {
+    if let Target::Job(id) = target {
+        if let Some(owner) = actor.ctx.registry.owner_of(*id) {
+            if owner != actor.id {
+                let road = if state.children.contains_key(&owner) {
+                    format!("; control stop {id} stops it")
+                } else {
+                    String::new()
+                };
+                return format!(
+                    "job {id} belongs to agent #{owner} — wait waits on what you own{road}"
+                );
+            }
+        }
+    }
+    target.unknown()
 }
 
 /// The refusal for a child this agent does not own — one sentence for the
@@ -8985,6 +9090,10 @@ fn spawn_outcome(ok: Option<&str>) -> Option<CallOutcome> {
 ///
 /// The `✉` is the listing's own mark and the count is its own rows; nothing
 /// here guesses a *phase*, which lives in the tree and not in the listing.
+/// A direct child's live job is a `jobs:` row at column zero, owner-tagged in
+/// the headline, so it counts as a job and makes the listing read as running
+/// by the same rule as the agent's own — it is not indented under `agents:`,
+/// where the parser would take it for another row's tail.
 fn status_outcome(ok: Option<&str>) -> Option<CallOutcome> {
     let text = ok?.trim_end();
     if text.starts_with("no children and no jobs") {
@@ -9019,16 +9128,15 @@ fn status_outcome(ok: Option<&str>) -> Option<CallOutcome> {
         if line.starts_with(' ') {
             continue;
         }
-        let running = line.contains(" running");
         match section {
             Section::Agents => {
                 agents += 1;
                 unread += usize::from(line.contains('✉'));
-                live |= running;
+                live |= line.contains(" running");
             }
             Section::Jobs => {
                 jobs += 1;
-                live |= running;
+                live |= job_row_running(line);
             }
             Section::None => {}
         }
@@ -9047,6 +9155,19 @@ fn status_outcome(ok: Option<&str>) -> Option<CallOutcome> {
         text: outcome.join(" · "),
         tone: if live { Tone::Running } else { Tone::None },
     })
+}
+
+/// Whether a `jobs:` row is a job still running: its headline opens with the
+/// job id followed by the ` running` state token (`#c2 running 3s · …`, own or
+/// owner-tagged child alike). Matching the token rather than the substring
+/// ` running` keeps a finished job's command or tail that happens to spell the
+/// word from making the listing read as live.
+fn job_row_running(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("#c") else {
+        return false;
+    };
+    let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    rest == " running" || rest.starts_with(" running ")
 }
 
 /// A `control`'s outcome: `#1 stopping`, `#1 messaged`, and the job that had
@@ -10178,7 +10299,7 @@ mod tests {
         assert_eq!(
             wait(
                 "wait timed out — #1's exclusive command (cargo bench) still holds the machine; \
-                  nothing you can call ends it"
+                 if the holder is your child, or below one, `control stop` on that child ends it"
             ),
             expect("the machine is held", Tone::Running)
         );
@@ -11063,6 +11184,11 @@ mod tests {
         );
         let parked = Outcome::Stopped(Stop::Reclaimed).line(3);
         assert!(parked.contains("mush reclaimed its thread"), "{parked}");
+        let cascaded = Outcome::Stopped(Stop::Cascaded).line(3);
+        assert!(
+            cascaded.contains("a stop aimed at an ancestor stopped the run"),
+            "a forwarded stop names the cascade that reached it: {cascaded}"
+        );
         assert!(
             Outcome::Stopped(Stop::Unrecorded)
                 .line(3)
@@ -11202,6 +11328,7 @@ mod tests {
         let cases = [
             (Outcome::Finished("done".into()), Committed::Finished),
             (Outcome::Stopped(Stop::Human), Committed::Stopped),
+            (Outcome::Stopped(Stop::Cascaded), Committed::Stopped),
             (Outcome::CutOff, Committed::CutOff),
             (
                 Outcome::Failed("no route".into()),
@@ -18794,10 +18921,10 @@ mod tests {
     /// And a hold that outlasts the wait: the timeout names the holder, the road
     /// back (`wait` again — a hold can outlive many waits) and the two moves for
     /// when it cannot: work that needs no shell, or an honest end to the run.
-    /// Nothing this agent can call ends *another agent's* hold — the holder here
-    /// is a sibling, which no `control` of this agent's reaches (the holder that
-    /// is its own child is the one road with a call, pinned below). The clock,
-    /// not a real ten minutes, is what reaches the deadline.
+    /// The holder here is a sibling, which no `control` of this agent's reaches;
+    /// a child or a descendant of one is the road the sentence names instead of
+    /// claiming nothing the agent can call ends the hold (pinned below). The
+    /// clock, not a real ten minutes, is what reaches the deadline.
     #[test]
     fn a_wait_that_no_holder_ends_times_out_and_names_it() {
         let clock = Arc::new(Advanceable::new());
@@ -18822,6 +18949,15 @@ mod tests {
             answer.contains("do work that needs no shell")
                 && answer.contains("finish this run and say you are blocked"),
             "and the two moves for when it cannot are named: {answer}"
+        );
+        assert!(
+            !answer.contains("nothing you can call ends it"),
+            "a descendant's hold is reachable through stopping its child, so the \
+             sentence cannot claim otherwise: {answer}"
+        );
+        assert!(
+            answer.contains("if the holder is your child, or below one, `control stop` on that child ends it"),
+            "the cascade's road is named without claiming an ancestry the books do not hold: {answer}"
         );
         assert!(
             clock.elapsed() >= Duration::from_secs(WAIT_TIMEOUT_SECS),
@@ -25641,5 +25777,573 @@ mod tests {
             return None;
         }
         Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    // ---- Stop cascades (R1′) ----
+
+    /// The three Stop arms all go through one helper: a direct cause stays
+    /// `Human`/`Parent` on the actor it was aimed at, and every child in the
+    /// books is forwarded a `Cascaded` Stop — never a forced `Parent`, and
+    /// never `Reclaimed`.
+    #[test]
+    fn stop_work_cascades_at_all_three_stop_sites_and_preserves_the_direct_cause() {
+        let (actor, mailbox) = test_actor("cascade-sites");
+
+        // drain_signals (mid-run): Human stays Human.
+        let mut state = ActorState::default();
+        let (child_tx, child_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, child_tx);
+        let cancel = AtomicBool::new(false);
+        mailbox.send(AgentMsg::Stop(Stop::Human)).unwrap();
+        drain_signals(&actor, &cancel, &mut state);
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(state.stop, Some(Stop::Human));
+        assert!(matches!(
+            child_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Cascaded))
+        ));
+        assert!(matches!(
+            child_rx.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Empty)
+        ));
+
+        // drain_mailbox (message boundary): Parent stays Parent.
+        let mut state = ActorState::default();
+        let (child_tx, child_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, child_tx);
+        let cancel = AtomicBool::new(false);
+        let mut messages = vec![Message::system("you are mush")];
+        mailbox.send(AgentMsg::Stop(Stop::Parent)).unwrap();
+        drain_mailbox(&actor, &cancel, &mut messages, &mut state);
+        assert!(cancel.load(Ordering::SeqCst));
+        assert_eq!(state.stop, Some(Stop::Parent));
+        assert!(matches!(
+            child_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Cascaded))
+        ));
+
+        // absorb (at rest): no cause recorded, the cascade still goes down,
+        // and `Reclaimed` is never sent as a message.
+        let mut state = ActorState::default();
+        let (child_tx, child_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, child_tx);
+        let mut messages = vec![Message::system("you are mush")];
+        let folded = absorb(
+            &actor,
+            &mut state,
+            &mut messages,
+            AgentMsg::Stop(Stop::Human),
+        );
+        assert!(matches!(folded, Fold::Idle));
+        assert_eq!(state.stop, None, "nothing is running to label");
+        assert!(matches!(
+            child_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Cascaded))
+        ));
+        absorb(
+            &actor,
+            &mut state,
+            &mut messages,
+            AgentMsg::Stop(Stop::Reclaimed),
+        );
+        assert!(
+            matches!(
+                child_rx.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Empty)
+            ),
+            "Reclaimed is never sent as a message"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// Parent → child → grandchild: every Stop level kills the jobs its own
+    /// actor owns, the actor the stop was aimed at keeps the cause it arrived
+    /// with, and every forwarded level reports the cascade cause, which is not
+    /// news.
+    #[test]
+    fn a_stop_cascade_kills_each_levels_own_jobs_and_keeps_per_level_causes() {
+        let machine = Arc::new(
+            ScriptedMachine::new()
+                .runs(Script::hangs())
+                .runs(Script::hangs())
+                .runs(Script::hangs()),
+        );
+        let clock = Arc::new(Advanceable::new());
+        let (parent, mailbox) =
+            scripted_tools_actor("cascade-jobs", machine.clone(), clock.clone());
+        let launch = |owner: u64| {
+            let job = machine
+                .spawn(&ShellCommand {
+                    command: "cargo build",
+                    root: Path::new("/tmp"),
+                })
+                .unwrap();
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            parent
+                .ctx
+                .registry
+                .launch(jobs::Launch::started(
+                    owner,
+                    "cargo build".to_string(),
+                    false,
+                    tx,
+                    job,
+                ))
+                .unwrap()
+        };
+        let own_job = launch(parent.id);
+        let child_job = launch(1);
+        let grandchild_job = launch(2);
+        assert_eq!(parent.ctx.registry.running(), 3);
+
+        let (child_my_tx, _child_my_rx) = crossbeam_channel::unbounded();
+        let (child_tx, child_rx) = crossbeam_channel::unbounded();
+        let (grandchild_my_tx, _gc_my_rx) = crossbeam_channel::unbounded();
+        let (grandchild_tx, grandchild_rx) = crossbeam_channel::unbounded();
+        let make_actor = |id: u64, my_tx: Sender<AgentMsg>, rx: Receiver<AgentMsg>| Actor {
+            ctx: parent.ctx.clone(),
+            id,
+            depth: 1,
+            ws: parent.ws.clone(),
+            branch: None,
+            fork: None,
+            base: None,
+            brief: "cascade".into(),
+            my_tx,
+            parent_tx: Some(parent.my_tx.clone()),
+            rx,
+        };
+        let child = make_actor(1, child_my_tx, child_rx);
+        let grandchild = make_actor(2, grandchild_my_tx, grandchild_rx);
+
+        // The human's Stop aimed at the parent: its own cause stays Human, its
+        // own job dies, and the child is handed the cascade.
+        let mut parent_state = ActorState::default();
+        parent_state.children.insert(1, child_tx);
+        let parent_cancel = AtomicBool::new(false);
+        mailbox.send(AgentMsg::Stop(Stop::Human)).unwrap();
+        drain_signals(&parent, &parent_cancel, &mut parent_state);
+        assert_eq!(parent_state.stop, Some(Stop::Human));
+        assert_eq!(machine.kills(), 1, "the parent's own job is killed");
+
+        // The child takes the forwarded Stop as Cascaded, kills its own job,
+        // and forwards Cascaded again.
+        let mut child_state = ActorState::default();
+        child_state.children.insert(2, grandchild_tx);
+        let child_cancel = AtomicBool::new(false);
+        drain_signals(&child, &child_cancel, &mut child_state);
+        assert_eq!(child_state.stop, Some(Stop::Cascaded));
+        assert_eq!(machine.kills(), 2, "the child's own job is killed");
+        assert!(!Outcome::Stopped(Stop::Cascaded).is_news());
+
+        // The grandchild takes the forward the same way and kills its job.
+        let mut grandchild_state = ActorState::default();
+        let grandchild_cancel = AtomicBool::new(false);
+        drain_signals(&grandchild, &grandchild_cancel, &mut grandchild_state);
+        assert_eq!(grandchild_state.stop, Some(Stop::Cascaded));
+        assert_eq!(machine.kills(), 3, "the grandchild's job is killed");
+
+        // The lines name the level: the direct cause is Human's, the forwarded
+        // ones are the cascade's.
+        assert!(Outcome::Stopped(Stop::Human)
+            .line(7)
+            .contains("the human stopped"));
+        let cascade_line = Outcome::Stopped(Stop::Cascaded).line(1);
+        assert!(
+            cascade_line.contains("a stop aimed at an ancestor stopped the run"),
+            "{cascade_line}"
+        );
+        assert_eq!(child_job, JobId(2));
+        assert_eq!(own_job, JobId(1));
+        assert_eq!(grandchild_job, JobId(3));
+        let _ = fs::remove_dir_all(parent.ws.root());
+    }
+
+    /// `Outcome::is_news` keeps the two direct stops news and both non-news
+    /// causes quiet: a cascade report must not wake the just-stopped parent.
+    #[test]
+    fn a_stopped_parent_is_not_woken_by_its_descendants_stopped_reports() {
+        let (actor, _mailbox) = test_actor("cascade-not-news");
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let mut state = ActorState::default();
+        state.children.insert(1, tx);
+        let mut messages = vec![Message::system("you are mush")];
+        let folded = absorb(
+            &actor,
+            &mut state,
+            &mut messages,
+            AgentMsg::ChildDone {
+                id: 1,
+                run: 1,
+                outcome: Outcome::Stopped(Stop::Cascaded),
+            },
+        );
+        assert!(
+            matches!(folded, Fold::Idle),
+            "a cascade report starts no paid run"
+        );
+        let line = messages.last().unwrap().text().to_string();
+        assert!(line.contains("#1 stopped"), "{line}");
+        assert!(
+            line.contains("a stop aimed at an ancestor stopped the run"),
+            "{line}"
+        );
+        assert!(Outcome::Stopped(Stop::Human).is_news());
+        assert!(Outcome::Stopped(Stop::Parent).is_news());
+        assert!(!Outcome::Stopped(Stop::Reclaimed).is_news());
+        assert!(!Outcome::Stopped(Stop::Cascaded).is_news());
+
+        // A descendant's direct Human report (the UI's `c` key sends it to
+        // every descendant) is quiet too when the parent itself has just been
+        // stopped: same keypress, no paid wake. A fresh parent still wakes on
+        // a human stop (pinned above), and the next run clears the mark.
+        state.stopped = true;
+        assert!(matches!(
+            absorb(
+                &actor,
+                &mut state,
+                &mut messages,
+                AgentMsg::ChildDone {
+                    id: 1,
+                    run: 2,
+                    outcome: Outcome::Stopped(Stop::Human),
+                },
+            ),
+            Fold::Idle
+        ));
+        let _ = run_cancel(&mut state);
+        assert!(!state.stopped, "a new run starts unstopped");
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// A direct cause outranks a forwarded cascade echo when both reach one
+    /// run (the UI sends the human's Stop to every descendant while the
+    /// ancestor also forwards its cascade).
+    #[test]
+    fn a_direct_stop_cause_outranks_a_cascaded_echo() {
+        let (actor, _mailbox) = test_actor("cascade-cause-order");
+        let mut state = ActorState::default();
+        let cancel = AtomicBool::new(false);
+        stop_work(&actor, &mut state, Stop::Cascaded, Some(&cancel));
+        assert_eq!(state.stop, Some(Stop::Cascaded));
+        stop_work(&actor, &mut state, Stop::Human, Some(&cancel));
+        assert_eq!(state.stop, Some(Stop::Human));
+        stop_work(&actor, &mut state, Stop::Cascaded, Some(&cancel));
+        assert_eq!(
+            state.stop,
+            Some(Stop::Human),
+            "a forwarded echo never overwrites the hand aimed at this actor"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// A parked or cut-off child has no live actor edge to cross: the cascade
+    /// ignores the send error and never hands the command to the UI to revive
+    /// one.
+    #[test]
+    fn a_cascade_ignores_a_parked_or_dead_edge_and_never_revives_it() {
+        let (actor, events, _mailbox) = recording_actor("cascade-dead-edge");
+        let mut state = ActorState::default();
+        let (parked_tx, parked_rx) = crossbeam_channel::unbounded();
+        drop(parked_rx);
+        let (live_tx, live_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, parked_tx);
+        state.children.insert(2, live_tx);
+        stop_work(&actor, &mut state, Stop::Human, None);
+        assert!(matches!(
+            live_rx.try_recv(),
+            Ok(AgentMsg::Stop(Stop::Cascaded))
+        ));
+        let asleep: Vec<_> = events
+            .events_for(AgentId(7))
+            .into_iter()
+            .filter(|event| matches!(event, AgentEvent::ChildAsleep { .. }))
+            .collect();
+        assert!(
+            asleep.is_empty(),
+            "a cascade never hands to the UI to revive: {asleep:?}"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    // ---- Parent sees and stops a direct child's jobs (R2′) ----
+
+    /// `status` lists a direct child's live job, owner-tagged and
+    /// headline-only, in the same jobs section, and the listing's digest counts
+    /// it as a job and reads the call as running.
+    #[test]
+    fn status_lists_a_direct_childs_live_job_owner_tagged_and_counts_it_in_the_digest() {
+        let machine = Arc::new(ScriptedMachine::new().runs(Script::hangs().says("child output")));
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor("status-child-job", machine.clone(), clock);
+        let (child_tx, _child_rx) = crossbeam_channel::unbounded();
+        let (other_tx, _other_rx) = crossbeam_channel::unbounded();
+        let mut state = ActorState::default();
+        state.children.insert(1, child_tx);
+        state.children.insert(2, other_tx);
+        state.running.insert(1);
+        note_completion(
+            &mut state,
+            2,
+            1,
+            Outcome::Finished("wrote the lexer".into()),
+        );
+        let job = machine
+            .spawn(&ShellCommand {
+                command: "cargo test",
+                root: Path::new("/tmp"),
+            })
+            .unwrap();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+        let id = actor
+            .ctx
+            .registry
+            .launch(jobs::Launch::started(
+                1,
+                "cargo test".to_string(),
+                false,
+                tx,
+                job,
+            ))
+            .unwrap();
+        assert_eq!(id, JobId(1));
+
+        let listing = status_tool(&actor, &state).unwrap();
+        assert!(listing.contains("#c1 running "), "{listing}");
+        assert!(listing.contains(" · agent #1 · cargo test"), "{listing}");
+        assert!(
+            !listing.contains("child output"),
+            "a child job is headline-only, with no window: {listing}"
+        );
+        let outcome = status_outcome(Some(&listing)).expect("a status has an outcome");
+        assert_eq!(outcome.text, "2 agents · 1 job · 1 unread");
+        assert_eq!(outcome.tone, Tone::Running);
+        assert!(
+            digest(
+                ToolName::Status,
+                &json!({}),
+                Some(&listing),
+                Path::new("/w")
+            )
+            .details
+            .is_empty(),
+            "the listing is its own payload, row for row"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// The digest's job rule: a child's live headline counts and reads as
+    /// running, while a command that merely spells ` running` does not make a
+    /// finished job live.
+    #[test]
+    fn status_outcome_reads_a_childs_job_headline_as_a_running_job() {
+        let outcome = status_outcome(Some(
+            "agents:\n#1 ◐ running on mush/1\njobs:\n#c2 running 3s · agent #1 · cargo test",
+        ))
+        .unwrap();
+        assert_eq!(outcome.text, "1 agent · 1 job");
+        assert_eq!(outcome.tone, Tone::Running);
+        let ended = status_outcome(Some("jobs:\n#c1 done: exit 0 · 2s · echo running")).unwrap();
+        assert_eq!(ended.text, "1 job");
+        assert_eq!(ended.tone, Tone::None);
+        let tailed = status_outcome(Some(
+            "jobs:\n#c2 running 3s · agent #1 · cargo test\n  tail line",
+        ))
+        .unwrap();
+        assert_eq!(tailed.text, "1 job");
+    }
+
+    /// `control stop` on a job id reaches the agent's own jobs and its direct
+    /// children's; a grandchild's keeps the foreign-owner refusal.
+    #[test]
+    fn control_stop_reaches_own_and_direct_child_jobs_and_refuses_a_grandchilds() {
+        let machine = Arc::new(
+            ScriptedMachine::new()
+                .runs(Script::hangs())
+                .runs(Script::hangs())
+                .runs(Script::hangs()),
+        );
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor("control-child-job", machine.clone(), clock);
+        let (child_tx, _child_rx) = crossbeam_channel::unbounded();
+        let mut state = ActorState::default();
+        state.children.insert(1, child_tx);
+        let start = |owner: u64| {
+            let job = machine
+                .spawn(&ShellCommand {
+                    command: "cargo build",
+                    root: Path::new("/tmp"),
+                })
+                .unwrap();
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            actor
+                .ctx
+                .registry
+                .launch(jobs::Launch::started(
+                    owner,
+                    "cargo build".to_string(),
+                    false,
+                    tx,
+                    job,
+                ))
+                .unwrap()
+        };
+        let own = start(actor.id);
+        let child = start(1);
+        let grandchild = start(2);
+        let cancel = AtomicBool::new(false);
+        let mut stop = |id: &str| {
+            exec_tool(
+                &actor,
+                &mut state,
+                ToolName::Control,
+                &json!({ "id": id, "action": "stop" }),
+                &cancel,
+            )
+        };
+        assert_eq!(
+            stop(&own.to_string()).unwrap(),
+            format!("stopping job {own}")
+        );
+        assert_eq!(
+            stop(&child.to_string()).unwrap(),
+            format!("stopping job {child}")
+        );
+        let refused = stop(&grandchild.to_string()).unwrap_err();
+        assert_eq!(
+            refused.text(),
+            format!("job {grandchild} belongs to agent #2"),
+            "a grandchild's job is reached through its parent's cascade, not by id"
+        );
+        let unknown = stop("c99").unwrap_err();
+        assert_eq!(unknown.text(), "no such job #c99 — status lists yours");
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// `wait({on})` stays own-only: a direct child's job is refused by naming
+    /// its owner and the call that does stop it, a foreign job by its owner,
+    /// and an id no record has keeps the `no such job` sentence.
+    #[test]
+    fn wait_on_a_childs_job_refuses_with_its_owner_and_the_stop_road() {
+        let machine = Arc::new(
+            ScriptedMachine::new()
+                .runs(Script::hangs())
+                .runs(Script::hangs()),
+        );
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor("wait-child-job", machine.clone(), clock);
+        let (child_tx, _child_rx) = crossbeam_channel::unbounded();
+        let mut state = ActorState::default();
+        state.children.insert(1, child_tx);
+        let start = |owner: u64| {
+            let job = machine
+                .spawn(&ShellCommand {
+                    command: "cargo test",
+                    root: Path::new("/tmp"),
+                })
+                .unwrap();
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            actor
+                .ctx
+                .registry
+                .launch(jobs::Launch::started(
+                    owner,
+                    "cargo test".to_string(),
+                    false,
+                    tx,
+                    job,
+                ))
+                .unwrap()
+        };
+        let child_job = start(1);
+        let foreign_job = start(2);
+        let cancel = AtomicBool::new(false);
+        let refused = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::Wait,
+            &json!({ "on": child_job.to_string() }),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.text(),
+            format!(
+                "job {child_job} belongs to agent #1 — wait waits on what you own; \
+                 control stop {child_job} stops it"
+            )
+        );
+        let foreign = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::Wait,
+            &json!({ "on": foreign_job.to_string() }),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(
+            foreign.text(),
+            format!("job {foreign_job} belongs to agent #2 — wait waits on what you own")
+        );
+        let unknown = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::Wait,
+            &json!({ "on": "c99" }),
+            &cancel,
+        )
+        .unwrap_err();
+        assert_eq!(unknown.text(), "no such job #c99 — status lists yours");
+
+        // A bare wait with nothing of its own on the books says nothing to
+        // wait for while a child's job runs: `wait` is own-only and `status`
+        // plus `control stop` are the child's job roads.
+        let mut empty = ActorState::default();
+        let bare = exec_tool(&actor, &mut empty, ToolName::Wait, &json!({}), &cancel).unwrap();
+        assert_eq!(bare, NOTHING_TO_WAIT_FOR);
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// A hold that outlasts the wait and belongs to a descendant the parent's
+    /// books do not name directly must not claim nothing the agent can call
+    /// ends it: stopping the child it descends from cascades the hold away.
+    #[test]
+    fn a_timeout_held_by_a_descendant_names_the_cascade_road() {
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor(
+            "wait-machine-descendant",
+            Arc::new(ScriptedMachine::new()),
+            clock,
+        );
+        let mut state = ActorState::default();
+        let cancel = AtomicBool::new(false);
+        let (child, _child_rx) = crossbeam_channel::unbounded();
+        state.children.insert(1, child);
+        state.completed.insert(
+            1,
+            Completion {
+                run: 1,
+                outcome: Outcome::Finished("spawned a benchmark".into()),
+            },
+        );
+        state.delivered.insert(1, 1);
+        // #2 is the child's own child (a grandchild from this actor's view):
+        // not in `state.children`, so only the cascade road names it.
+        actor.ctx.registry.take_machine(2, "cargo bench").unwrap();
+
+        let answer = exec_tool(&actor, &mut state, ToolName::Wait, &json!({}), &cancel).unwrap();
+        assert!(answer.contains("wait timed out"), "{answer}");
+        assert!(answer.contains("#2's exclusive command"), "{answer}");
+        assert!(
+            !answer.contains("nothing you can call ends it"),
+            "a descendant's hold is reachable through the cascade: {answer}"
+        );
+        assert!(
+            answer.contains(
+                "if the holder is your child, or below one, `control stop` on that child ends it"
+            ),
+            "the road is named without claiming an ancestry the books do not hold: {answer}"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
     }
 }

@@ -20232,15 +20232,18 @@ model = "m"
     }
 
     /// The other road the human's "have we wired Ctrl-C to kill every running
-    /// agent?" could have taken: a parent's stop fanning out to its children.
-    /// There is no such road — `cancel_requested` hands one actor one Stop, and
-    /// no ending travels back down the tree — and this pins its absence, because
-    /// a parent's stop killing its children would be the same surprise one level
-    /// over. The fan-out keys are the explicit ones: `Ctrl-X`
-    /// (`interrupt_all`) and `Ctrl-N`/quit (`Shutdown` to every mailbox).
+    /// agent?" could have taken is now the rule: a Stop cascades to
+    /// descendants. `cancel_requested` sends the human's own Stop to the
+    /// addressed actor and to every descendant through the tree's parent links,
+    /// because the UI is the one holder of the whole ancestry (and the one hand
+    /// that reaches across a parked or cut-off edge the actor-side cascade
+    /// cannot cross). The actor's row keeps `Thinking` until it reports its
+    /// own ending — the UI does not invent a `Cancelling` mark for a row it did
+    /// not address — but the Stop is in its mailbox and its in-flight flag is
+    /// flipped.
     #[test]
-    fn stopping_a_parent_does_not_stop_its_children() {
-        let (mut app, _rx) = test_app("no-cascade");
+    fn stopping_a_parent_stops_its_children() {
+        let (mut app, _rx) = test_app("cascade");
         let child = live_child(&mut app, 1, 0);
         begin_run(&mut app, AgentId::ROOT);
         begin_run(&mut app, AgentId(1));
@@ -20255,14 +20258,11 @@ model = "m"
         assert_eq!(
             app.tree.agents[1].phase,
             Phase::Thinking,
-            "the child keeps running"
+            "the child's row keeps its phase until its own actor reports the ending"
         );
         assert!(
-            matches!(
-                child.try_recv(),
-                Err(crossbeam_channel::TryRecvError::Empty)
-            ),
-            "and its mailbox never hears the parent's Stop"
+            matches!(child.try_recv(), Ok(AgentMsg::Stop(agent::Stop::Human))),
+            "and its mailbox hears the parent's Stop, with the human's own hand"
         );
     }
 
