@@ -47,7 +47,7 @@ pub enum Phase {
     /// model names.
     Thinking,
     /// The last thing the agent reported doing: a tool call's own label
-    /// (`edit_file src/lib.rs`, `run_command cargo test`), or how the run's
+    /// (`edit_file src/lib.rs`, `shell cargo test`), or how the run's
     /// worktree ended (`committed abc123 on mush/1`). It lasts until the next
     /// label or until the model's next turn ([`Phase::Thinking`]).
     Activity(String),
@@ -1044,7 +1044,7 @@ impl AgentTree {
     ///
     /// The phase between one tool's label and the next one: before this event
     /// existed, a finished tool's label stayed on the row and in the foot
-    /// through the whole model call that followed it, so a `run_command` that
+    /// through the whole model call that followed it, so a `shell` that
     /// had already exited still read as the machine working.
     ///
     /// The guards are [`Self::activity`]'s, each for its own reason: only a run
@@ -2045,7 +2045,7 @@ impl AgentTree {
     /// (`phase_detail`).
     ///
     /// The compact log's in-flight row wears this age ([`super::Chat`]), and
-    /// the fact is *already here* — the row's own `⚙ run_command cargo test
+    /// the fact is *already here* — the row's own `⚙ shell cargo test
     /// 4s` and the pane's `… 4s` are one clock, not two. Only
     /// [`Phase::Activity`] answers: a thought, a fold, a wait that is really
     /// parked elsewhere and every ending are not a call running, and a status
@@ -2177,10 +2177,10 @@ mod tests {
     fn a_phase_says_what_it_is_doing_in_words() {
         assert_eq!(Phase::Thinking.words().as_deref(), Some("thinking"));
         assert_eq!(
-            Phase::Activity("run_command cargo test".to_string())
+            Phase::Activity("shell cargo test".to_string())
                 .words()
                 .as_deref(),
-            Some("run_command cargo test")
+            Some("shell cargo test")
         );
         // A run parked in a `wait` names what it waits on, from the same
         // [`Phase::waiting`] the glyph reads.
@@ -2192,10 +2192,10 @@ mod tests {
         // in the `…` `summarize_args` cut a long command with: neither is a
         // word, and the foot's dots would make the second two ellipses.
         assert_eq!(
-            Phase::Activity("run_command cargo …".to_string())
+            Phase::Activity("shell cargo …".to_string())
                 .words()
                 .as_deref(),
-            Some("run_command cargo")
+            Some("shell cargo")
         );
         // A label with no words keeps the one generic word `doing` falls back
         // to, so the foot never paints a bare dot.
@@ -2394,11 +2394,11 @@ mod tests {
 
         // An event that arrives after the fold already ended changes nothing:
         // the run it belonged to keeps whatever phase it has.
-        tree.activity(AgentId::ROOT, "run_command cargo test");
+        tree.activity(AgentId::ROOT, "shell cargo test");
         tree.compacting_ended(AgentId::ROOT, false);
         assert_eq!(
             tree.node(AgentId::ROOT).unwrap().phase,
-            Phase::Activity("run_command cargo test".to_string()),
+            Phase::Activity("shell cargo test".to_string()),
             "a fold that is over does not blank a run that is not"
         );
     }
@@ -2879,7 +2879,7 @@ mod tests {
 
         // A tool named itself a minute and a half ago: the age the row paints
         // is the tool's, and the next request must not inherit it.
-        tree.activity(id, "run_command cargo test");
+        tree.activity(id, "shell cargo test");
         tree.age(id, Duration::from_secs(90));
         tree.thinking(id);
         assert_eq!(tree.node(id).unwrap().phase, Phase::Thinking);

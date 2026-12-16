@@ -599,11 +599,11 @@ pub(crate) fn host_of(url: &str) -> &str {
 }
 
 /// Tokens every request reserves for the tool schemas. The eleven schemas
-/// serialise to 7,268 bytes — ~7.3 kB, ~2.4 K tokens at the 3 bytes/token
+/// serialise to 7,631 bytes — ~7.7 kB, ~2.5 K tokens at the 3 bytes/token
 /// heuristic — against the bound `prompt`'s `schemas_fit_the_budget_reserve`
 /// test enforces (`SCHEMA_TOKENS * 3` = 9,000 bytes): the reserve rounds up, so
 /// the round number is the reserve and not the measurement, and the schemas have
-/// ~1.7 kB of room before a growth is what moves the number.
+/// ~1.4 kB of room before a growth is what moves the number.
 ///
 /// The schemas are context paid on *every* request, so this is a real cost.
 /// Ownership keeps it down: the prompts carry how to work (the rules, the
@@ -613,7 +613,7 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// twelve tools to six took the payload from ~5.1 KB to ~3.5 KB on the premise
 /// that the shell reads, lists and writes better than a bespoke tool; three of
 /// those tools are back, because that premise fails in two places the shell
-/// cannot reach — the machine lock refuses every `run_command` while a sibling
+/// cannot reach — the machine lock refuses every `shell` while a sibling
 /// holds it (finding H31), and a shell cannot carry an image. `edit_file`
 /// earned the other direction: its second,
 /// top-level `old_string`/`new_string` shape is gone, which is where the schema
@@ -630,8 +630,11 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// produces; that schema took the payload past 2 500 tokens' worth of bytes,
 /// so the reserve moved rather than the call. One schema has since gone: the
 /// shell's `rg` was the road the model already reached for, and a tool that
-/// only duplicated it was removed. The `schemas_fit_the_budget_reserve` test is
-/// what makes growth a decision rather than a silent drift.
+/// only duplicated it was removed. The shell itself is now `shell`, with an
+/// aligned optional `description` label beside `run_in_background` and
+/// `exclusive` — the descriptions stay short, so the payload is close to the
+/// measurement above. The `schemas_fit_the_budget_reserve` test is what makes
+/// growth a decision rather than a silent drift.
 pub const SCHEMA_TOKENS: usize = 3_000;
 
 impl Config {

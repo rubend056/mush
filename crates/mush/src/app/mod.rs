@@ -6050,7 +6050,7 @@ impl App {
     }
 
     /// What a quit would kill, one item per thing that dies: `#0 thinking`,
-    /// `#3 run_command + 1 job`.
+    /// `#3 shell + 1 job`.
     ///
     /// The set is [`Self::working_agents`] — the predicate `Ctrl-C` and the
     /// tree's `c` already ask, so the line cannot name an agent that has
@@ -8761,7 +8761,7 @@ mod tests {
                     ),
                     tool_call(
                         "c4",
-                        "run_command",
+                        "shell",
                         serde_json::json!({
                             "command": "time python3 scripts/loc_history.py 2>&1 | tail -6"
                         }),
@@ -13369,7 +13369,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     serde_json::json!({"command": "cargo test -p mush-core --all-targets"}),
                 )]),
                 ..Message::assistant("")
@@ -13504,7 +13504,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     serde_json::json!({"command": "cargo test -p mush-core --all-targets"}),
                 )]),
                 ..Message::assistant("")
@@ -14796,7 +14796,7 @@ mod tests {
     }
 
     /// Quitting kills the command an agent is *waiting on*, not only a detached
-    /// job. A `run_command` without `detach` is spawned for the length of a tool
+    /// job. A `shell` without `run_in_background` is spawned for the length of a tool
     /// call and used to be registered nowhere, so `kill_all` — the last thing
     /// `App::drop` does — could not see it: a plain `sleep 10; touch marker`
     /// survived a clean `Ctrl-Q`, in its own process group, and did its work
@@ -17214,7 +17214,7 @@ mod tests {
                         id: format!("call-{at}"),
                         kind: "function".to_string(),
                         function: mush_core::message::FunctionCall {
-                            name: "run_command".to_string(),
+                            name: "shell".to_string(),
                             arguments: "{}".to_string(),
                         },
                     })
@@ -17304,7 +17304,7 @@ mod tests {
             AgentEvent::Message(Message::tool("call-0", "one line")),
         );
         app.tree
-            .activity(AgentId::ROOT, "run_command cargo test".to_string());
+            .activity(AgentId::ROOT, "shell cargo test".to_string());
 
         app.chat.insert("also rename the module");
         app.send_message();
@@ -18951,7 +18951,7 @@ mod tests {
         assert_eq!(text_of(&app), "glyphs: ascii · this session");
         let rows = labels(&app.picker.as_ref().expect("the ascii table").items);
         assert!(
-            rows.iter().any(|row| row.contains("$ run_command")),
+            rows.iter().any(|row| row.contains("$ shell")),
             "the ascii mark, in the table's own row: {rows:?}"
         );
 
@@ -18960,7 +18960,7 @@ mod tests {
         assert_eq!(text_of(&app), "glyphs: symbols · this session");
         let rows = labels(&app.picker.as_ref().expect("the symbols table").items);
         assert!(
-            rows.iter().any(|row| row.contains("❯ run_command")),
+            rows.iter().any(|row| row.contains("❯ shell")),
             "the symbol mark, in the table's own row: {rows:?}"
         );
     }
@@ -20484,7 +20484,7 @@ model = "m"
 
     /// The human's own report, at the surface they read it on: a tool finishes,
     /// the model is asked again, and the row and the foot still said
-    /// `run_command …` — the label of work that was over — for the whole model
+    /// `shell …` — the label of work that was over — for the whole model
     /// call. The run here is real and its events travel the UI's channel, so
     /// this reads the phase the actor's own `Thinking` event leaves: the second
     /// reply is held, which is what proves the moment is a request in flight.
@@ -20496,7 +20496,7 @@ model = "m"
             Scripted::new()
                 .calls(vec![tool_call(
                     "c0",
-                    "run_command",
+                    "shell",
                     serde_json::json!({ "command": "printf hello > note.txt" }),
                 )])
                 .held(held.clone())
@@ -25600,7 +25600,7 @@ model = "m"
         );
     }
 
-    /// The agreement walk's own turn: two `run_command` calls of one assistant
+    /// The agreement walk's own turn: two `shell` calls of one assistant
     /// message, each carrying a heredoc — the first's script one line, the
     /// second's two. Every block is a header, its script's detail rows (painted
     /// from the *ask's* own arguments) and a two-row payload, and every one of
@@ -25613,14 +25613,14 @@ model = "m"
                 tool_calls: Some(vec![
                     tool_call(
                         "c1",
-                        "run_command",
+                        "shell",
                         serde_json::json!({
                             "command": "python3 - <<'PYA'\nprint(\"alpha\")\nPYA"
                         }),
                     ),
                     tool_call(
                         "c2",
-                        "run_command",
+                        "shell",
                         serde_json::json!({
                             "command": "python3 - <<'PYB'\nprint(\"beta\")\nprint(\"beta two\")\nPYB"
                         }),

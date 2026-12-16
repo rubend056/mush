@@ -180,7 +180,7 @@ impl Symbols {
             // The ascii rung takes the letter its own name starts with.
             ToolName::Usages => ("↥ ", "U "),
             // The ordinary TUI prompt glyph.
-            ToolName::RunCommand => ("❯ ", "$ "),
+            ToolName::Shell => ("❯ ", "$ "),
             // Arrows: a child hangs off this.
             ToolName::SpawnAgent => ("↳ ", "+ "),
             // Geometric Shapes, and already mush's own running mark. The same
@@ -381,7 +381,7 @@ fn sample(tool: ToolName) -> Sample {
             Some("12 hits in 4 files"),
             Some((Some("12 hits"), Some("1.4KB"))),
         ),
-        ToolName::RunCommand => (
+        ToolName::Shell => (
             "cargo test -p mush",
             Some("5s"),
             Some((Some("41L"), Some("1.2KB"))),

@@ -111,7 +111,7 @@ pub const STATUS_WINDOW: usize = 6_000;
 
 /// How much of a job's command a **listing's** headline carries, in columns.
 ///
-/// A `run_command` is uncapped upstream — a 2 KB script is an ordinary call —
+/// A `shell` is uncapped upstream — a 2 KB script is an ordinary call —
 /// while `status` is the one tool result bounded on its own terms
 /// ([`STATUS_WINDOW`]), and every headline in it carries the command: a headline
 /// that spelled one whole would put an unbounded line on top of a bounded
@@ -139,7 +139,11 @@ pub(crate) const POLL: Duration = Duration::from_millis(10);
 pub const CMD_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// How long a command may run as a tool call before it becomes a job.
-pub const CMD_DETACH_AFTER: Duration = Duration::from_secs(60);
+///
+/// Ten seconds is long enough for an ordinary command to finish and short
+/// enough that a server or a watch answers with its job id while the model is
+/// still reading the result.
+pub const CMD_DETACH_AFTER: Duration = Duration::from_secs(10);
 
 /// How long a job may live, in wall time, before mush ends it.
 ///
@@ -321,7 +325,7 @@ impl JobOutcome {
     /// [`STATUS_COMMAND_COLUMNS`].
     ///
     /// `status` carries every job's headline on top of the one window its
-    /// answer spends ([`STATUS_WINDOW`]) and a `run_command` is uncapped
+    /// answer spends ([`STATUS_WINDOW`]) and a `shell` is uncapped
     /// upstream — a 2 KB script is an ordinary call — so a headline that spelled
     /// one whole would put an unbounded line on top of a bounded window, however
     /// many jobs there are. The cut is the same field-cut a refusal sentence
@@ -629,7 +633,7 @@ impl Live {
     }
 }
 
-/// A command running as a *tool call* — `run_command` without `detach`, which
+/// A command running as a *tool call* — `shell` without `run_in_background`, which
 /// the agent waits on — held where everything that stops mush's work can reach
 /// it.
 ///
@@ -840,7 +844,7 @@ impl Refused {
             // (`wait` covers what the agent owns). Saying so is the difference
             // between an instruction and a wild goose chase.
             Refused::Budget => format!(
-                "cannot detach: {MAX_JOBS} commands are already running as jobs (the limit is \
+                "cannot run in background: {MAX_JOBS} commands are already running as jobs (the limit is \
                  machine-wide). Stop one of your own with control, or wait for one of your own with \
                  wait; a sibling's job is neither — work without it until a slot frees"
             ),
@@ -912,7 +916,7 @@ impl Refused {
     }
 }
 
-/// What to start. Built by the caller (`run_command`), which owns the decision
+/// What to start. Built by the caller (`shell`), which owns the decision
 /// to detach; the registry owns admission and watching.
 ///
 pub struct Launch {
@@ -935,7 +939,7 @@ pub struct Launch {
 
 /// Where a `Launch`'s running process group comes from.
 enum Source {
-    /// Started by the caller and handed over now — what `detach: true` does.
+    /// Started by the caller and handed over now — what `run_in_background: true` does.
     Started(Box<dyn Job>),
     /// Held by a `Foreground` the caller has finished with: the command keeps
     /// running, and the hold it carried becomes this job's record.
@@ -1165,8 +1169,8 @@ impl Registry {
     /// Whether there is room for one more job, as of right now.
     ///
     /// The question is asked at two different moments, and only the first of
-    /// them is before a process exists: `run_command` asks it up front for
-    /// `detach: true` — a command that cannot be watched must not be started —
+    /// them is before a process exists: `shell` asks it up front for
+    /// `run_in_background: true` — a command that cannot be watched must not be started —
     /// while a *foreground* command asks it only to decide whether a command
     /// that outlives `CMD_DETACH_AFTER` has somewhere to go. On that path the
     /// process is already running, and the budget is really decided when
@@ -1301,7 +1305,7 @@ impl Registry {
                     //
                     // The sibling half is a guard, not a road (finding H29):
                     // every exclusive caller reaches `launch` through
-                    // `run_command`'s `take_machine`, which refuses any existing
+                    // `shell`'s `take_machine`, which refuses any existing
                     // holder — the owner included — so between that claim and
                     // this handover no other agent can hold the machine. It
                     // stays because the alternative, on the day it *is*
@@ -1414,7 +1418,7 @@ impl Registry {
 
     /// Stop every job one agent started, and every command it is running as a
     /// tool call. A `Stop` aimed at an agent means "stop the work in flight",
-    /// and a `run_command` the agent is waiting on is work in flight.
+    /// and a `shell` the agent is waiting on is work in flight.
     ///
     /// A machine claim the owner still held goes with the work: an actor that
     /// vanished (the UI's `report_cut_off`) never runs its own release, and a
@@ -2533,7 +2537,7 @@ mod tests {
         lone.kill_all();
     }
 
-    /// A command is uncapped upstream — a `run_command` may carry a 2 KB script
+    /// A command is uncapped upstream — a `shell` may carry a 2 KB script
     /// — and a status headline used to name one whole, on top of
     /// `STATUS_WINDOW`: the bound above was only kept by padding with 256 bytes
     /// a job. The headline cuts the command, like every other line the model
@@ -3150,7 +3154,7 @@ mod tests {
 
     /// The lock lives here, so who holds the machine and what a refused sibling
     /// is told are this module's facts even before `exclusive` is wired to
-    /// `run_command`.
+    /// `shell`.
     #[test]
     fn the_machine_is_held_by_one_agent_at_a_time() {
         let registry = Registry::bare();

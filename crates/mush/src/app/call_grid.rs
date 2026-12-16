@@ -126,7 +126,7 @@
 //! command already runs there) and a subdirectory is shown workspace-relative;
 //! it is recovered from the command the model wrote, never guessed.
 //!
-//! **The script a call carries.** A `run_command` whose first line opens a
+//! **The script a call carries.** A `shell` whose first line opens a
 //! heredoc — `python3 - <<'PY'`, `git commit -F - <<'EOF'` — holds the actual
 //! work in its arguments' *later* lines, which no row of the ask could show
 //! (the ask is the first line, and the compact log is one row). The unfolded
@@ -737,7 +737,7 @@ fn ask_roles(tool: ToolName, ask: &str) -> Vec<Piece> {
         // A command is read per stage: each `|`/`;`/`&&`/`||` stage's program
         // is a target it ran, that program's arguments qualify it, and the
         // operator that ends a stage is the [`Role::Seam`] a row may end at.
-        ToolName::RunCommand => stages(ask),
+        ToolName::Shell => stages(ask),
         // A read's window is the one thing that qualifies the file it names.
         ToolName::ReadFile => match ask.rsplit_once(' ') {
             Some((head, tail)) if is_window(tail) => vec![
@@ -1370,7 +1370,7 @@ pub(crate) fn details(
 }
 
 /// The rows a call's own arguments unfold to, and nothing of the pane: the
-/// script a `run_command` carries ([`script_rows`]) and the replacement or
+/// script a `shell` carries ([`script_rows`]) and the replacement or
 /// content of the two file writers ([`writer_rows`]).
 ///
 /// This is the **derivation** the unfolded view paints from — unpadded and
@@ -1443,7 +1443,7 @@ fn arguments_of(arguments: &str) -> Option<serde_json::Value> {
 /// a payload costs, and the compact log — which paints no detail row at all —
 /// keeps its one row per call whatever the script says.
 fn script_rows(tool: ToolName, arguments: &str) -> Vec<String> {
-    if tool != ToolName::RunCommand {
+    if tool != ToolName::Shell {
         return Vec::new();
     }
     let Some(args) = arguments_of(arguments) else {
@@ -1796,11 +1796,11 @@ mod tests {
         rows.iter().map(text).collect()
     }
 
-    /// A `run_command` call carrying `command`, where both the digest and the
+    /// A `shell` call carrying `command`, where both the digest and the
     /// painter read it: the ask's own text, and the heredoc a script block
     /// comes from.
     fn command_call(command: &str) -> ToolCall {
-        let mut call = call("run_command");
+        let mut call = call("shell");
         call.function.arguments = serde_json::json!({ "command": command }).to_string();
         call
     }
@@ -1901,8 +1901,8 @@ mod tests {
                 Some("41L 1.2KB"),
             );
             for rows in [
-                one(&call("run_command"), &facts, width, "❯ "),
-                many(&call("run_command"), &facts, width, "❯ "),
+                one(&call("shell"), &facts, width, "❯ "),
+                many(&call("shell"), &facts, width, "❯ "),
             ] {
                 for row in &rows {
                     let row = text(row);
@@ -1942,7 +1942,7 @@ mod tests {
     fn the_verdict_sits_at_the_arrow_and_the_measure_at_the_panes_edge() {
         let facts = facts("cargo test -p mush", Some("exit 3"), Some("41L 1.2KB"));
         for width in 60..=200 {
-            let row = text(&many(&call("run_command"), &facts, width, "❯ ")[0]);
+            let row = text(&many(&call("shell"), &facts, width, "❯ ")[0]);
             let grid = Grid::of(width);
             let at = row.find("exit 3").expect("the verdict is painted");
             assert_eq!(
@@ -1982,7 +1982,7 @@ mod tests {
         // column's own — is painted either way, so the row keeps the shape its
         // one-clause twin has.
         let measured = facts("cargo test -p mush", None, Some("41L 1.2KB"));
-        let row = text(&many(&call("run_command"), &measured, 88, "❯ ")[0]);
+        let row = text(&many(&call("shell"), &measured, 88, "❯ ")[0]);
         assert_eq!(row, split_row("❯ cargo test -p mush", "", "41L 1.2KB", 88));
         let at = row.find('→').expect("the arrow is the column's own mark");
         assert_eq!(
@@ -2000,10 +2000,10 @@ mod tests {
     #[test]
     fn the_rung_falls_back_to_one_clause_and_never_crushes_the_verdict() {
         let exit = facts("cargo test", Some("exit 3"), Some("41L 1.2KB"));
-        let row = text(&many(&call("run_command"), &exit, 59, "❯ ")[0]);
+        let row = text(&many(&call("shell"), &exit, 59, "❯ ")[0]);
         assert_eq!(row, one_clause_row("❯ cargo test", "exit 3", 59));
         assert!(!row.contains("41L"), "under the rung the measure is gone");
-        let row = text(&many(&call("run_command"), &exit, 60, "❯ ")[0]);
+        let row = text(&many(&call("shell"), &exit, 60, "❯ ")[0]);
         assert!(row.ends_with("41L 1.2KB"), "at the rung it splits: {row:?}");
         // The same pane, a pair that does not fit: the verdict keeps the whole
         // box and the measure waits for a wider pane.
@@ -2012,7 +2012,7 @@ mod tests {
             Some("no children and no jobs"),
             Some("12345L/67890L 1.2MB"),
         );
-        let row = text(&many(&call("run_command"), &long, 88, "❯ ")[0]);
+        let row = text(&many(&call("shell"), &long, 88, "❯ ")[0]);
         assert_eq!(
             row,
             one_clause_row("❯ cargo test", "no children and no jobs", 88)
@@ -2053,7 +2053,7 @@ mod tests {
     #[test]
     fn a_cut_ask_and_a_cut_measure_keep_the_arrow_on_its_column() {
         let rows = one(
-            &call("run_command"),
+            &call("shell"),
             &facts(&"a long ask ".repeat(30), Some("exit 3"), Some("41L 1.2KB")),
             90,
             "❯ ",
@@ -2097,10 +2097,10 @@ mod tests {
     #[test]
     fn a_long_argument_gets_a_size_marker() {
         let facts = facts("python3 - <<'PY'", None, None);
-        let short = long_call("run_command", ARGUMENT_MARKER - 1);
+        let short = long_call("shell", ARGUMENT_MARKER - 1);
         let row = text(&many(&short, &facts, 88, "❯ ")[0]);
         assert_eq!(row, "❯ python3 - <<'PY'", "under the threshold: nothing");
-        let long = long_call("run_command", ARGUMENT_MARKER);
+        let long = long_call("shell", ARGUMENT_MARKER);
         let row = text(&many(&long, &facts, 88, "❯ ")[0]);
         assert_eq!(
             row, "❯ python3 - <<'PY' (300B)",
@@ -2121,7 +2121,7 @@ mod tests {
     #[test]
     fn the_cut_never_eats_the_marker() {
         let long_ask = facts(&"x".repeat(400), None, None);
-        let call = long_call("run_command", 4_000);
+        let call = long_call("shell", 4_000);
         for width in 20..=120 {
             let row = text(&one(&call, &long_ask, width, "❯ ")[0]);
             let budget = Grid::of(width).ask_columns();
@@ -2493,13 +2493,7 @@ mod tests {
     /// guessing at one.
     #[test]
     fn a_call_with_no_command_paints_no_script() {
-        assert!(painted(&details(
-            &call("run_command"),
-            &facts("ls", None, None),
-            60,
-            "❯ "
-        ))
-        .is_empty());
+        assert!(painted(&details(&call("shell"), &facts("ls", None, None), 60, "❯ ")).is_empty());
         assert!(painted(&details(
             &call("frobnicate"),
             &facts("x", None, None),
@@ -2830,7 +2824,7 @@ mod tests {
             let ask = ask_pieces(&call(tool), &facts(ask, None, None), mark);
             (ask.head, ask.body)
         };
-        let (head, body) = roles("run_command", "❯ ", "seq 1 20 | tail -3");
+        let (head, body) = roles("shell", "❯ ", "seq 1 20 | tail -3");
         assert_eq!(head, vec![("❯ ".to_string(), Role::Named)]);
         assert_eq!(
             body,
@@ -2846,7 +2840,7 @@ mod tests {
         // A chain is read the same way, and its operators are the seams a row
         // may end at: the program of *every* stage is bright, not the first
         // stage's alone, and the operator itself is neither.
-        let (_, body) = roles("run_command", "❯ ", "wc -l f && grep -n x f ; tail -2");
+        let (_, body) = roles("shell", "❯ ", "wc -l f && grep -n x f ; tail -2");
         assert_eq!(
             body,
             vec![
@@ -2871,7 +2865,7 @@ mod tests {
             "cargo test 2>&1",
             "cargo test > out.log",
         ] {
-            let (_, body) = roles("run_command", "❯ ", ask);
+            let (_, body) = roles("shell", "❯ ", ask);
             assert!(
                 !body.iter().any(|(_, role)| *role == Role::Seam),
                 "{ask:?} invented a seam: {body:?}"

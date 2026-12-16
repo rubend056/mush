@@ -1509,7 +1509,7 @@ mod tests {
                  {"role":"system","content":"you are mush"},
                  {"role":"user","content":"task"},
                  {"role":"assistant","tool_calls":[
-                    {"type":"function","function":{"name":"run_command","arguments":"{}"}}
+                    {"type":"function","function":{"name":"shell","arguments":"{}"}}
                  ]},
                  {"role":"tool","content":"test result: ok","tool_call_id":""}
                ]"#,

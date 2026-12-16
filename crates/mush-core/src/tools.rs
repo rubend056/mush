@@ -19,7 +19,7 @@ use crate::text;
 /// -n '1,200p'`, `ls -la`, `mkdir -p && cat > f` — and `edit_file` stayed for
 /// the one property the shell cannot offer, an exact-and-unique replacement.
 /// Two facts brought the three back, and neither is taste: the machine lock
-/// refuses *every* `run_command` while another agent holds it, so "the shell can
+/// refuses *every* `shell` while another agent holds it, so "the shell can
 /// do it" is false exactly when an agent is blind; and the shell cannot carry
 /// bytes that are not text, so an image had no road at all. `list_files`,
 /// `read_file` and `write_file` work beside a lock and take an image.
@@ -46,7 +46,7 @@ pub enum ToolName {
     WriteFile,
     ListFiles,
     Usages,
-    RunCommand,
+    Shell,
     SpawnAgent,
     Status,
     Control,
@@ -64,7 +64,7 @@ impl ToolName {
         ToolName::WriteFile,
         ToolName::ListFiles,
         ToolName::Usages,
-        ToolName::RunCommand,
+        ToolName::Shell,
         ToolName::SpawnAgent,
         ToolName::Status,
         ToolName::Control,
@@ -86,7 +86,7 @@ impl ToolName {
             ToolName::WriteFile => "write_file",
             ToolName::ListFiles => "list_files",
             ToolName::Usages => "usages",
-            ToolName::RunCommand => "run_command",
+            ToolName::Shell => "shell",
             ToolName::SpawnAgent => "spawn_agent",
             ToolName::Status => "status",
             ToolName::Control => "control",
@@ -95,7 +95,13 @@ impl ToolName {
     }
 
     /// The tool a name refers to, or `None` when the model invented one.
+    ///
+    /// `run_command` is [`ToolName::Shell`]'s old name, kept as an alias so
+    /// calls stored in old sessions and transcripts still resolve.
     pub fn parse(name: &str) -> Option<ToolName> {
+        if name == "run_command" {
+            return Some(ToolName::Shell);
+        }
         Self::ALL.into_iter().find(|tool| tool.as_str() == name)
     }
 
@@ -280,7 +286,7 @@ pub fn edits_arg(args: &Value) -> Result<Vec<Edit>, String> {
 /// inside a CRLF file, which `git diff` shows as a whole-file change the next
 /// time anything normalizes the endings. So an edit whose `old` or `new` holds
 /// `\n` or `\r` is refused in words on such a file, naming the endings and the
-/// roads that can do the work (`run_command`, `write_file`); an edit that stays
+/// roads that can do the work (`shell`, `write_file`); an edit that stays
 /// inside a line lands byte for byte and touches no ending (finding B7). A
 /// *mixed* file is not a CRLF file and is left to the byte-exact rule — see
 /// [`crate::text::is_crlf`].
@@ -353,7 +359,7 @@ fn apply_one(
     if text::is_crlf(current) && (old.contains(['\n', '\r']) || new.contains(['\n', '\r'])) {
         return Err(format!(
             "{at}{rel}'s lines end with CRLF — an old_string or new_string holding a line break \
-             or a \\r cannot be applied; a line's own text edits exactly, and run_command \
+             or a \\r cannot be applied; a line's own text edits exactly, and shell \
              (`sed -i`, `perl -pi`) or write_file is the road for anything across lines"
         ));
     }
@@ -517,6 +523,12 @@ mod tests {
         assert_eq!(ToolName::parse("write_file"), Some(ToolName::WriteFile));
         assert_eq!(ToolName::parse("list_files"), Some(ToolName::ListFiles));
         assert_eq!(ToolName::parse("usages"), Some(ToolName::Usages));
+        assert_eq!(ToolName::parse("shell"), Some(ToolName::Shell));
+        assert_eq!(
+            ToolName::parse("run_command"),
+            Some(ToolName::Shell),
+            "the old name still resolves for calls stored in old sessions"
+        );
         assert_eq!(ToolName::parse("wait"), Some(ToolName::Wait));
         assert_eq!(ToolName::parse("nonsense"), None);
         assert_eq!(ToolName::parse("read"), None);
@@ -537,6 +549,10 @@ mod tests {
         let all: Vec<&str> = ToolName::ALL.iter().map(|t| t.as_str()).collect();
         assert_eq!(all, TOOL_NAMES.to_vec());
         assert_eq!(TOOL_NAMES.len(), 11);
+        assert!(
+            !TOOL_NAMES.contains(&"run_command"),
+            "the schema says shell"
+        );
         let orchestration: Vec<&str> = ToolName::ORCHESTRATION.iter().map(|t| t.as_str()).collect();
         assert_eq!(orchestration, ORCHESTRATION_TOOLS.to_vec());
         // Only delegation bounds a tree. `status`, `control` and `wait` are how

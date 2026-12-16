@@ -39,7 +39,7 @@ spec: the spec is the doc comments beside the code, written as the reason, and
   eleven tools: `edit_file` changes exact text, `read_file` reads a line window
   (and is the one road an image travels by), `outline` sketches a file's
   declarations, `write_file` replaces whole files, `list_files` maps the tree,
-  `usages` answers who mentions a symbol, `run_command` is the shell (and the
+  `usages` answers who mentions a symbol, `shell` is the shell (and the
   text-search road: `rg`), `spawn_agent` delegates, and `status`, `control` and
   `wait` manage what it started — a long command becomes a **job** the agent
   can check on later (§3).
@@ -88,11 +88,11 @@ and the signal road are POSIX facilities, and each of the five is structural.
 
 ### Why there are file tools beside a shell
 
-`run_command` stays the road for what a shell is for — git, tests, builds — and
+`shell` stays the road for what a shell is for — git, tests, builds — and
 the file tools cover the two reads a shell cannot serve:
 
 - **A lock refuses reads too.** A sibling's `exclusive` command refuses every
-  `run_command` (§5.6), which is right for a build and wrong for a read: the file
+  `shell` (§5.6), which is right for a build and wrong for a read: the file
   tools take no lock and work beside one.
 - **A shell cannot carry an image.** A picture on disk is bytes no shell command
   hands back to a model that can see; `read_file` is the tool that carries one
@@ -123,7 +123,7 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   resolves its `path` against the root and rejects an escape (`..`, absolute
   paths, and a component that is not a name at all — a Windows prefix — is
   `invalid path`), and `write_file` refuses the workspace root itself; but
-  `run_command` is a real shell. One command shape *is* stopped rather than
+  `shell` is a real shell. One command shape *is* stopped rather than
   trusted: a walk of the whole filesystem rooted at `/` (`find /`,
   `cd / && find`, `du /`, `ls -R /`, `grep -r … /`) is refused at the spawn with
   a sentence naming the road, because it thrashes the disk every agent shares.
@@ -153,7 +153,7 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   `— end of file`). A `read_file` of a file past 32 MB is refused (a window
   cannot get past it — the file is opened whole first), and a walk skips a
   file past 2 MB *in one file* and counts it, so a "no match" that skipped a
-  file says how many and names `run_command` as the road — `usages` walks the
+  file says how many and names `shell` as the road — `usages` walks the
   tree that way and says it the same way. An image past its cap is refused
   with a downscale as the road, and an image the run's model is not documented to
   see is refused *before* it is sent, so a request that cannot be read never
@@ -174,6 +174,8 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   runs until the human stops it. A shell command runs in its own process group
   with a 120 s timeout (`CMD_TIMEOUT_SECS`) and a hard 8 MB output limit
   (`CMD_OUTPUT_LIMIT`), and delegation is bounded in depth and fan-out (§5.5).
+  A command that outlives `CMD_DETACH_AFTER` (10 s) stops being a tool call and
+  becomes a job instead (§5.6).
 
 ---
 
@@ -210,8 +212,8 @@ delegation tool, and three that manage what an agent started:
 | `outline` | `path` | the definitions in one file, one row per declaration — `line  <that line, cut to a width>` — so a file's shape costs a screen instead of a window; textual and best-effort across the languages a source file is likely to be written in (Rust, Go, Python, JavaScript and TypeScript, C and C++, C#, Java, Swift, Kotlin, Ruby, PHP, Scala, Haskell, SQL, and the rest — it is not a compiler: macro-generated items are invisible, and a Java method whose return type is not `void`, a C `int main(void)`, a shell `build() {` and an assembly label `main:` are misses), and beside code it outlines Markdown headings (`.md`, `.markdown`), TOML table headers (`.toml`), Makefile targets (`Makefile`, `makefile`, `GNUmakefile`, `.mk`) and top-level CSS selectors (`.css`), each by a line rule of its own; each row is the anchor `read_file {offset}` and `edit_file {old_string}` are built from; a file with no definitions answers with a sentence, never a refusal |
 | `write_file` | `path`, `content` | create or replace a whole file, parent directories included; the answer is one line naming what it replaced; the workspace root itself is refused |
 | `list_files` | `path?` | the files under a path, one per line in the walk's own order (the cap ends the walk, so there is no global sort); build and VCS directories are skipped, as is `.mush` — mush's own state, session and pastes and the isolated children's checkouts among it, so a listing is the work and not the bookkeeping (a path under it is still opened by name, and a listing asked for `.mush` still descends into it); capped at `LIST_LIMIT` names with the way past it |
-| `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — the walk is the whole workspace, and a narrower question is `run_command`'s (`rg -n -w`) — and no word toggle exists anywhere: the word is the rule above |
-| `run_command` | `command`, `detach?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); 120 s timeout, output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so; `detach` starts a job at once, `exclusive` takes the machine lock (§5.6) |
+| `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — the walk is the whole workspace, and a narrower question is `shell`'s (`rg -n -w`) — and no word toggle exists anywhere: the word is the rule above |
+| `shell` | `command`, `description?`, `run_in_background?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); `description` is an optional 5–10 word label shown in the call row instead of the raw command; a command that outlives `CMD_DETACH_AFTER` (10 s) detaches into a job by itself and a job is killed after 4h, `run_in_background` starts a job at once (the old `detach` key is still read as an alias), `exclusive` takes the machine lock (§5.6); 120 s timeout (the fallback when the job budget is full), output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so |
 | `spawn_agent` | `brief`, `title?`, `base?` | a new agent with its own transcript; `title` names its row, and `base` forks a worktree on `mush/<id>` for it (§5.5) |
 | `status` | — | your children and your jobs in one listing: each child's state and branch, each job's state, age and command; `✉` marks a result you have not read; a listing, not a delivery — `wait` hands results over |
 | `control` | `id`, `action`, `text?` | stop or message one, naming it as `status` prints it (`2` for a child, `c2` for a job); a job can only be stopped |
@@ -315,7 +317,7 @@ Three facts decide whether an image travels:
   by withholding a picture a seeing endpoint would have read.
 - **An image is capped (2 MB) and cannot be windowed.** `offset`/`limit` are
   lines and an image has none, so the refusal names the one road that makes a big
-  picture readable: downscale it with `run_command` and read that.
+  picture readable: downscale it with `shell` and read that.
 
 How an image is **weighed** (pixels, not bytes), where its dimensions come from,
 and how a stored transcript sheds the bytes in place:
@@ -587,7 +589,7 @@ scaffolding a view
 does not read (a heading's `#`s, a quote's `>`, a checkbox's brackets, a table's
 pipes and delimiter row, a fence's two lines) left unpainted. It is
 deliberately not a document renderer — no paragraph reflow, no nested lists, no
-HTML — and it changes no bytes: tool results and `run_command` output, the
+HTML — and it changes no bytes: tool results and `shell` output, the
 human's own lines, briefs, notices and the model's reasoning rows are painted
 raw, so a `#` there is a comment and an `*` a glob. What the copy road hands
 another program is the *source* lines of a reply, never the painted screen. Both
@@ -685,11 +687,12 @@ The ask is built from the call's own arguments — a path shown relative to the
 workspace, a read's window (`text.rs 1408→1530`), a command's leading `cd <dir> &&`
 (below) and its trailing output
 shaping (`2>&1`, `2>/dev/null`, `| cat`, `| head -N`, `| tail -N`) stripped,
-because what the shaping cost is already in the payload's line count. A `wait`
+because what the shaping cost is already in the payload's line count; a
+command that carries a `description` reads as that label instead. A `wait`
 names the one target it waited on (`⧗ #2`, `⧗ c3`) and a bare `⧗` waits on
 everything; a `spawn_agent` reads as the child's `title` where it was given one
 and as the brief's first line where it was not (`↳ table layout fixes`); a
-command that ran detached or exclusively says so, dim, after its ask
+command that ran in the background or exclusively says so, dim, after its ask
 (`❯ cargo test · background`). The mark is the row's one bright thing and the
 call's named target keeps the ask's colour — a path, a symbol, a command's
 program per stage — while what *qualifies* it goes dim: a read's window, a
@@ -730,7 +733,7 @@ because every command already runs there, and a directory inside the workspace
 is shown relative to it. Any other `cd` — a second one, one behind another
 command, one with no `&&` after it — stays in the ask where the model wrote it.
 
-**The script a call carries.** A `run_command` whose first line opens a heredoc
+**The script a call carries.** A `shell` whose first line opens a heredoc
 (`python3 - <<'PY'`, `git commit -F - <<'EOF'`) holds its real work in the
 arguments' later lines, which no row of the ask can show: the unfolded view
 paints the body under the call at the call's own gutter, dim, behind one row
@@ -810,7 +813,7 @@ Each tool's call wears one glyph *instead of* its name — `▤ src/a.rs 5→7`,
 mark and the ask it made, and a result's payload
 stands at that mark's own width, so a call and its output read as one block.
 The table is the tool's: `read_file ▤`, `write_file ✎`, `edit_file ±`,
-`list_files ▦`, `usages ↥`, `run_command ❯`, `spawn_agent ↳`, `status ◐`,
+`list_files ▦`, `usages ↥`, `shell ❯`, `spawn_agent ↳`, `status ◐`,
 `control ⇄`, `wait ⧗`, `outline ≣`, and `⚙` for a name no tool answers to (the
 model can invent one); each mark is one glyph and one space, and every glyph is
 one column to the terminal as well as to the layout. No mark is an
@@ -1041,7 +1044,7 @@ capped: two rows for the notes and one for the count, and what did not fit is on
 row saying `+N more lines · /notes`; `/notes` reads the whole list, opening on
 the head of the newest note and labelling itself `line n/m`. While a run is in
 flight the foot's lowest row is the pane's own activity line, in the same words
-the row above uses (`run_command cargo test.`, `thinking.`, `waiting on
+the row above uses (`shell cargo test.`, `thinking.`, `waiting on
 results.`, the fold's own sentence, `cancelling.`); the dots are the whole
 animation, and nothing is painted at rest. The kinds and their lifetimes:
 `crates/mush/src/app/chat.rs` (`Rank`, `SAID_TTL`, `Chat::foot`).
@@ -1341,10 +1344,10 @@ patience.
 | history until it is merged | ports (a dev server, a benchmark's fixed port), build caches, package stores, `~/.cargo`, `/tmp`, databases, containers, dev servers, wall-clock (so every timing measurement), and tokens — invisible, and the one with a bill |
 
 **1. Long commands detach; they are not killed.** A command that outlives
-`CMD_DETACH_AFTER` stops being a tool call and becomes a **job**: mush answers
+`CMD_DETACH_AFTER` (10 s) stops being a tool call and becomes a **job**: mush answers
 `[still running — detached as #c2; you will be told when it finishes]` and the
 process keeps going in its own process group (a dev server asks for the same
-thing from the start with `run_command`'s `detach`). When the machine-wide budget
+thing from the start with `run_in_background`). When the machine-wide budget
 is already full there is no room to hand a job to, and the foreground timeout is
 the whole story then.
 
@@ -1369,13 +1372,13 @@ hold eight builds each. They die with their agent (`Shutdown`, Ctrl-N), with
 mush itself — its process groups are killed on exit — and with a `Stop` aimed at
 their owner, because Ctrl-C means “stop the work in flight”, and a job is work
 in flight. A job also has an age ceiling, `JOB_MAX_AGE` (4 h of wall time,
-hardcoded): without it a hung `detach` held its slot, its process group and its
+hardcoded): without it a hung background job held its slot, its process group and its
 scratch files until mush quit, and the kill says so — `#c3 killed: it ran past
 the 4h ceiling · 4h00m · cargo run`. There is no knob, on purpose: a ceiling a
 config can raise is not a ceiling on the disk every agent shares.
 
 **3. One command at a time may own the machine.**
-`run_command({command, exclusive: true})` takes a workspace-wide lock.
+`shell({command, exclusive: true})` takes a workspace-wide lock.
 Timing-sensitive work — benchmarks, profiling, `--test-threads=1`, anything that
 binds a fixed port — then runs without a sibling stealing cores or a port, and
 everyone else is queued behind it and then refused, by name, rather than silently
@@ -1394,10 +1397,10 @@ that holds the lock releases it when it ends — and a wait that finds a result
 nobody has read hands that over first, so the road back can be two waits. A
 detached exclusive job holds the lock for its whole life. The lock coordinates
 *agents*; it cannot see the human's own build or an unrelated process, so it is
-“agents do not fight each other”, not isolation. It is a lock on `run_command`
+“agents do not fight each other”, not isolation. It is a lock on `shell`
 and nothing else: the file tools take no lock, so `read_file`, `list_files`,
 `usages`, `outline`, `write_file` and `edit_file` all work beside a
-held one. Text search has no tool of its own: `rg` runs through `run_command`,
+held one. Text search has no tool of its own: `rg` runs through `shell`,
 which the lock refuses. The root is
 exempt from a lock it did not take — it commands beside a held one and is *told*
 it did (`beside_note`) — because being blind for the duration of a child's
@@ -1408,7 +1411,7 @@ human sees jobs beyond the `⚙N` their owner's row already wears is `[OPEN]`
 (§11).
 
 **4. Every command mush runs is a guest.** Every child mush starts — a
-`run_command`, a `detach: true` job, a foreground call handed to the registry —
+`shell`, a `run_in_background: true` job, a foreground call handed to the registry —
 is set to `nice` 10 right after it spawns (`CHILD_NICE` in
 `crates/mush/src/machine.rs`): lower priority than everything the human's own
 shell starts, so an agent's build queues behind their editor instead of ahead of
@@ -1691,7 +1694,7 @@ python3 scripts/smoke.py target/debug/mush /tmp/mush-smoke --sigterm
    scrollback enough?
 2. `[OPEN]` Token accounting per agent: a rough meter per row would make a
    `MAX_AGENTS` fan-out legible, but the character heuristic is wrong by design.
-3. `[OPEN]` Should `run_command` be denied by default and enabled per session?
+3. `[OPEN]` Should `shell` be denied by default and enabled per session?
 4. `[OPEN]` Do we ship the MCP bridge ourselves, or leave it to the community?
 5. `[OPEN]` Does the human need to *type into* a subagent's pane (today that path
    is a nudge), or is watching enough now that the row and its footer carry the

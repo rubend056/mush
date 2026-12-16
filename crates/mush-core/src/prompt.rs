@@ -23,7 +23,7 @@ Rules:\n\
 - Work inside the workspace: paths are workspace-relative (\"src/main.rs\", not an absolute \
 path), and a command runs with its cwd at the workspace root.{isolation}\n\
 - `read_file` and `list_files` read; `write_file` creates or replaces a whole file; \
-`edit_file` changes exact text in one. `run_command` is the shell, for everything else (git, \
+`edit_file` changes exact text in one. `shell` is the shell, for everything else (git, \
 tests, builds).\n\
 - Prefer less: removing behaviour, lines and concepts beats adding them. Solve the problem in front of \
 you, not the class you can imagine, and say what you did not build — scope is part of the answer.\n\
@@ -48,7 +48,7 @@ fn rules(isolated: bool) -> String {
 /// What is true of the machine for every agent, root or leaf.
 const MACHINE: &str = "\
 The machine is shared (CPU, ports, /tmp — a worktree isolates files, nothing else):\n\
-- A long command detaches into a job instead of dying: run_command answers \"[still running — detached \
+- A long command detaches into a job instead of dying: shell answers \"[still running — detached \
 as #c2; …]\" and the command keeps its own process group — one that writes past the output limit is the \
 exception, killed rather than detached, and the result says so. The tools' schemas say what starts one, \
 and what reads, waits on or stops it.\n\
@@ -57,7 +57,7 @@ port): a sibling's command queues behind it and is refused if the lock outlasts 
 the machine`) — and then a subagent's `wait` is the road back: it blocks until the machine is free \
 (however many waits that takes — the schema says what each one hands over), and one more call runs. \
 Never retry a refused call in a loop. The file tools work beside a lock it did not take; only \
-`run_command` is refused by it. The root is exempt from a lock it did not take: it works \
+`shell` is refused by it. The root is exempt from a lock it did not take: it works \
 beside the holder, told when it did, only its own exclusive claim is refused, and its `wait` does \
 not block on the lock.";
 
@@ -306,9 +306,9 @@ pub fn tool_schemas() -> Vec<Value> {
              identifier resolution, no scope, no call graph — so a comment or a string can be \
              a row and a miss is not proof the symbol is absent (the files the walk could \
              not read are counted). No `path`: the walk is the whole workspace, and a \
-             narrower question is `run_command`'s (`rg -n -w`). And no word flag: the word \
+             narrower question is `shell`'s (`rg -n -w`). And no word flag: the word \
              is this call's own rule — alphanumerics and `_` — so a caller who wants the \
-             regex boundary writes `\\b` into a `run_command` pattern.",
+             regex boundary writes `\\b` into a `shell` pattern.",
             json!({
                 "type": "object",
                 "properties": {
@@ -318,15 +318,17 @@ pub fn tool_schemas() -> Vec<Value> {
             }),
         ),
         tool(
-            ToolName::RunCommand,
-            "Run a shell command. A command that writes past 8 MiB of output is killed and its \
+            ToolName::Shell,
+            "Run a shell command. One that outlives 10s detaches into a job by itself, and a job \
+             is killed after 4h. A command that writes past 8 MiB of output is killed and its \
              result says so; the road on is a narrower command. A result too big for the context \
              window is cut, and the cut says how to read on.",
             json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Sh command." },
-                    "detach": { "type": "boolean", "description": "Return at once; it keeps running as a job (a server, a watch) and you are told when it finishes. One that outlives 60s detaches by itself; a job is killed after 4h." },
+                    "description": { "type": "string", "description": "Optional. A 5\u{2013}10 word label for the transcript row, shown instead of the raw command." },
+                    "run_in_background": { "type": "boolean", "description": "Return at once; it keeps running as a job (a server, a watch) and you are told when it finishes." },
                     "exclusive": { "type": "boolean", "description": "Own the machine while it runs: siblings are refused, not interleaved." }
                 },
                 "required": ["command"]
@@ -451,7 +453,7 @@ mod tests {
             "write_file",
             "list_files",
             "usages",
-            "run_command",
+            "shell",
             "status",
             "control",
             "wait",
@@ -461,7 +463,7 @@ mod tests {
         assert!(!names.contains(&"spawn_agent"), "{names:?}");
     }
 
-    /// `run_command` says what the code does with a command that writes past
+    /// `shell` says what the code does with a command that writes past
     /// the output limit: it is *killed*, and the result says so. The schema
     /// used to describe a cut — which is what happens to a result too big for
     /// the *window*, and not what happens at the limit — so the model planned
@@ -477,16 +479,32 @@ mod tests {
     /// limit has to change them here.
     #[test]
     fn the_command_schema_names_the_output_kill() {
-        let run_command = tool_schemas()
+        let shell = tool_schemas()
             .into_iter()
-            .find(|schema| schema["function"]["name"] == "run_command")
-            .expect("run_command has a schema");
-        let description = run_command["function"]["description"].as_str().unwrap();
+            .find(|schema| schema["function"]["name"] == "shell")
+            .expect("shell has a schema");
+        let description = shell["function"]["description"].as_str().unwrap();
         assert!(description.contains("killed"), "{description}");
         assert!(description.contains("8 MiB"), "{description}");
         assert!(
             description.contains("narrower"),
             "the road on is named: {description}"
+        );
+        assert!(
+            description.contains("10s") && description.contains("4h"),
+            "the auto-detach wait and the job ceiling are named: {description}"
+        );
+        let parameters = &shell["function"]["parameters"];
+        let properties = parameters["properties"].as_object().unwrap();
+        assert_eq!(
+            properties.keys().collect::<Vec<_>>(),
+            vec!["command", "description", "exclusive", "run_in_background"],
+            "the aligned argument list: {properties:?}"
+        );
+        assert_eq!(parameters["required"], json!(["command"]));
+        assert!(
+            !properties.contains_key("timeout"),
+            "no timeout argument: CMD_TIMEOUT_SECS is the fallback alone"
         );
         // The machine block does not claim a command never dies: the one road
         // that kills it is stated beside the detach it is the exception to.
@@ -495,10 +513,10 @@ mod tests {
     }
 
     /// `usages` takes the symbol and nothing else: no `path` — the walk is the
-    /// whole workspace and a narrower question is `run_command`'s — and no word
+    /// whole workspace and a narrower question is `shell`'s — and no word
     /// flag anywhere, which the schema used to promise ("a word toggle") while
     /// none existed. The word is the rule's own, alphanumerics and `_`; a caller
-    /// who wants the regex boundary writes `\b` into a `run_command` pattern —
+    /// who wants the regex boundary writes `\b` into a `shell` pattern —
     /// a letter outside ASCII is a word character here, which `\bcafé\b`
     /// misses (`crate::tools`' argument).
     #[test]
@@ -520,7 +538,7 @@ mod tests {
         let description = usages["function"]["description"].as_str().unwrap();
         assert!(!description.contains("word toggle"), "{description}");
         assert!(
-            description.contains("`run_command`") && description.contains("`rg -n -w`"),
+            description.contains("`shell`") && description.contains("`rg -n -w`"),
             "the road that narrows a file is named: {description}"
         );
         assert!(
@@ -874,7 +892,7 @@ mod tests {
     /// Every tool already runs in the workspace with its cwd at the root, so
     /// paths are workspace-relative and nothing invites an absolute one. The
     /// rule lives in the shared prompt block and is not restated in
-    /// `run_command`'s schema: one home, so the two cannot drift (the schema
+    /// `shell`'s schema: one home, so the two cannot drift (the schema
     /// says what the call is, the prompt how to work). The never-touch sentence
     /// is the isolated child's alone
     /// (`only_an_isolated_subagent_is_told_never_to_touch_outside_paths`).

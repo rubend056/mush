@@ -912,7 +912,7 @@ fn placeholder(image: &Image) -> String {
         // the road that still reaches it.
         format!(
             "[image: {name} ({format}; the name cannot travel as a path) — bytes dropped to save \
-             room; run_command (`ls -b`) reaches the file if you need it]"
+             room; shell (`ls -b`) reaches the file if you need it]"
         )
     }
 }
@@ -1975,7 +1975,7 @@ mod tests {
             "the model is not sent to a path that does not exist: {text:?}"
         );
         assert!(
-            text.contains("run_command (`ls -b`)"),
+            text.contains("shell (`ls -b`)"),
             "the road that reaches it is named: {text:?}"
         );
     }

@@ -954,7 +954,7 @@ pub enum AgentEvent {
     /// closing line about its worktree.
     ///
     /// It is the truth about a machine busy *locally*, which is why a parked
-    /// `wait` and a long `run_command` keep it: the tool's own label is the
+    /// `wait` and a long `shell` keep it: the tool's own label is the
     /// fact the row is for. It holds until the next label — or until the
     /// model's turn starts ([`AgentEvent::Thinking`]), which is what a run
     /// wears between a finished tool and the request that follows it.
@@ -973,7 +973,7 @@ pub enum AgentEvent {
     /// Emitted at the one place a request is asked (`run_loop`), after the fit
     /// tests and immediately before the ask, so a request refused before the
     /// wire paints no phase for a request that never went out. A tool that
-    /// blocks locally — a parked `wait`, a long `run_command` — emits none:
+    /// blocks locally — a parked `wait`, a long `shell` — emits none:
     /// those are tool calls, and the tool's own label is what the row should
     /// say while the machine is busy with them.
     Thinking,
@@ -1182,7 +1182,7 @@ pub struct AgentCtx {
     /// sink in a test. Carried here rather than reached for directly, so an
     /// actor cannot quietly take a second path to the UI.
     pub events: Arc<dyn Events>,
-    /// How a `run_command` is started and watched. The real one runs `sh` in
+    /// How a `shell` is started and watched. The real one runs `sh` in
     /// its own process group; a test scripts the end state instead, so the
     /// timeout, the cancellation and the output cap need no subprocess.
     pub machine: Arc<dyn Machine>,
@@ -1340,7 +1340,7 @@ struct ActorState {
     /// batch starts, spent by each result as it is stored, and `None` outside a
     /// batch — then [`result_cap`]'s config half is the whole bound.
     ///
-    /// A per-result cap is not enough: a `run_command` batch is unbounded in
+    /// A per-result cap is not enough: a `shell` batch is unbounded in
     /// count, so four results each answering to [`Config::cmd_cap`] would add
     /// four fifths of the budget to a transcript with a fifth of room. The
     /// first result takes its share of that fifth first, and each later one
@@ -3605,12 +3605,12 @@ fn run_turns(
 
         // The model's turn is starting, and the tools before it are done: no
         // other event says so. The last `Status` named a tool *before* it ran,
-        // so without this the row and the foot kept `run_command …` — the
+        // so without this the row and the foot kept `shell …` — the
         // label of a command that had already exited — through the whole model
         // call that followed it. Said here, after the fold, the trim and the
         // fit tests, so a request refused before the wire paints no phase for
         // one that never went out. A tool that blocks locally (`wait`, a long
-        // `run_command`) emits none: it is a tool call, and the tool's own
+        // `shell`) emits none: it is a tool call, and the tool's own
         // label is the truth while it runs.
         actor.ctx.emit(actor.id, AgentEvent::Thinking);
 
@@ -3778,7 +3778,7 @@ fn run_turns(
                 actor.ctx.emit(actor.id, AgentEvent::Message(message));
             }
             // A cut-off reply is not a result, but it is usually a *big* answer
-            // rather than a broken model (a whole file in one `run_command`, or
+            // rather than a broken model (a whole file in one `shell`, or
             // a long reasoning pass). Ask for smaller pieces and carry on;
             // only keep failing if the model will not write that small.
             cut_offs += 1;
@@ -5046,15 +5046,13 @@ fn exec_tool(
                 .to_string(),
         ));
     }
-    // `run_command` is the one tool that can be refused before anything runs
+    // `shell` is the one tool that can be refused before anything runs
     // (the machine lock, the job budget), so it returns the verdict itself;
     // every other tool either ran or failed. `read_file` owns its output type
     // for the same kind of reason: it is the one tool whose result can be an
     // image as well as text.
     let answer = match tool {
-        ToolName::RunCommand => {
-            return run_command(actor, state, args, cancel).map(ToolOutput::from)
-        }
+        ToolName::Shell => return shell(actor, state, args, cancel).map(ToolOutput::from),
         ToolName::ReadFile => return read_tool(actor, state, args).map_err(ToolError::Failed),
         ToolName::SpawnAgent => spawn_tool(actor, state, args),
         ToolName::Status => status_tool(actor, state),
@@ -5606,7 +5604,7 @@ fn machine_held(held: &jobs::Held) -> String {
 /// A job's report is folded into the transcript at a *message boundary*
 /// (`fold_completions`), not when the job ends: `note_job` only records it, so a
 /// `wait` standing inside the tool call that started the job — exactly
-/// `[run_command{detach:true}, wait]` — is before every boundary that has not
+/// `[shell{run_in_background:true}, wait]` — is before every boundary that has not
 /// happened yet and the line is unread *here*. Asking only about children is
 /// what parked a finished job's line behind a sibling's exclusive hold for the
 /// whole timeout, the blindness H13 is about, one id space over (finding A3).
@@ -6675,7 +6673,7 @@ fn list_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, 
 /// **No argument narrows the walk**, and that is a decision, not an omission.
 /// `path` would make this a text search with a different match; the question
 /// this tool exists to answer — who uses this? — is about the whole workspace,
-/// and a scoped question is `run_command`'s (`rg -n -w`), which has the path
+/// and a scoped question is `shell`'s (`rg -n -w`), which has the path
 /// and the pattern. There is no case knob because a symbol's spelling *is* the
 /// thing (`Write` and `write` are different names), and no `word` toggle
 /// because the word rule is the tool: turning it off is a text search by
@@ -6691,7 +6689,7 @@ fn usages_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String
     let mut notes = Vec::new();
     if found.more {
         notes.push(format!(
-            "the first {USAGES_LIMIT} hits — run_command (`rg -n -w`) reads the rest"
+            "the first {USAGES_LIMIT} hits — shell (`rg -n -w`) reads the rest"
         ));
     }
     if found.skipped > 0 {
@@ -6787,11 +6785,9 @@ fn usages_group_header(group: &FileUsages) -> String {
 fn skipped_note(skipped: usize) -> String {
     let cap = WALK_FILE_CAP / (1024 * 1024);
     if skipped == 1 {
-        format!("1 file was skipped (binary or over {cap} MB); run_command (`rg`) reads it")
+        format!("1 file was skipped (binary or over {cap} MB); shell (`rg`) reads it")
     } else {
-        format!(
-            "{skipped} files were skipped (binary or over {cap} MB); run_command (`rg`) reads them"
-        )
+        format!("{skipped} files were skipped (binary or over {cap} MB); shell (`rg`) reads them")
     }
 }
 
@@ -6804,9 +6800,9 @@ fn unnamed_note(unnamed: usize) -> String {
     let why = "a line break in the name, bytes that are not UTF-8, or leading/trailing whitespace \
                the tools' own trim would drop";
     if unnamed == 1 {
-        format!("1 file was not named ({why}); run_command (`ls -b`, `rg`) reads it")
+        format!("1 file was not named ({why}); shell (`ls -b`, `rg`) reads it")
     } else {
-        format!("{unnamed} files were not named ({why}); run_command (`ls -b`, `rg`) reads them")
+        format!("{unnamed} files were not named ({why}); shell (`ls -b`, `rg`) reads them")
     }
 }
 
@@ -6837,7 +6833,7 @@ fn shown_path(rel: &str) -> String {
 ///
 /// The read is the strict whole read ([`Workspace::read_file`]): a file that is
 /// not valid UTF-8 is refused before any edit is attempted, naming the offset,
-/// the encoding problem and the road (`iconv` through `run_command`), and every
+/// the encoding problem and the road (`iconv` through `shell`), and every
 /// byte is left as it was. The model's `read_file` tool still *shows* such a
 /// file lossily — a window is not an edit, and a refusal to show it would hide
 /// the file from the one tool that can diagnose it — but the road that writes
@@ -6908,7 +6904,7 @@ fn beside_note(text: String, held: Option<&jobs::Held>) -> String {
     }
 }
 
-/// The sentence a `Refused::Machine` gets in `run_command`, chosen by the road
+/// The sentence a `Refused::Machine` gets in `shell`, chosen by the road
 /// the asker actually took: the root is exempt from the lock and never queues
 /// (see [`Refused::root_message`]), a sibling queues for `LOCK_QUEUE` and is
 /// refused only when the lock outlasts it ([`Refused::message`]), and a sibling
@@ -6927,7 +6923,7 @@ fn machine_refusal(actor: &Actor, held: jobs::Held, queued: bool) -> String {
     }
 }
 
-fn run_command(
+fn shell(
     actor: &Actor,
     state: &mut ActorState,
     args: &Value,
@@ -6937,10 +6933,13 @@ fn run_command(
     let command = command.as_str();
     // A wrongly-typed field is refused, never defaulted: `exclusive: "true"`
     // used to run a benchmark beside a sibling's lock — two exclusive commands
-    // interleaved, the one thing the lock exists to prevent — and `detach:
-    // "yes"` used to become a foreground call, a 60 s block and for anything
-    // longer the 120 s kill `detach` promises not to apply (finding A7).
-    let detach = tools::arg_bool(args, "detach", false)?;
+    // interleaved, the one thing the lock exists to prevent — and
+    // `run_in_background: "yes"` (the old `detach: "yes"` key included) used
+    // to become a foreground call, a CMD_DETACH_AFTER block and for anything
+    // longer the CMD_TIMEOUT_SECS kill it promises not to apply (finding A7).
+    let run_in_background = tools::arg_bool(args, "run_in_background", false)?;
+    let legacy_detach = tools::arg_bool(args, "detach", false)?;
+    let run_in_background = run_in_background || legacy_detach;
     let exclusive = tools::arg_bool(args, "exclusive", false)?;
     let registry = actor.ctx.registry.clone();
     // Two decisions, both made *before* a process exists: whether this command
@@ -6971,7 +6970,7 @@ fn run_command(
             return Err(ToolError::Refused(machine_refusal(actor, held, true)));
         }
     }
-    if detach && !registry.has_room() {
+    if run_in_background && !registry.has_room() {
         return Err(ToolError::Refused(Refused::Budget.message(actor.id)));
     }
     if exclusive {
@@ -6983,11 +6982,12 @@ fn run_command(
             .take_machine(actor.id, command)
             .map_err(|held| ToolError::Refused(machine_refusal(actor, held, false)))?;
     }
-    // `detach: true` asks for a job from the start: the model knows it started
-    // a server, and waiting sixty seconds to be told so is not an answer. This
-    // is the *only* path that spawns here — every other command is spawned once,
-    // by `run_shell`, which is the thing that watches it.
-    if detach {
+    // `run_in_background: true` asks for a job from the start: the model knows
+    // it started a server, and waiting out CMD_DETACH_AFTER to be told so is
+    // not an answer. This is the *only* path that spawns here — every other
+    // command is spawned once, by `run_shell`, which is the thing that watches
+    // it.
+    if run_in_background {
         let spawned = actor
             .ctx
             .machine
@@ -7016,8 +7016,8 @@ fn run_command(
         return Ok(beside_note(detached_line(id), beside.as_ref()));
     }
     // A foreground command that outlives `CMD_DETACH_AFTER` becomes a job too —
-    // unless there is no room for one, in which case the 120 s timeout and the
-    // output cap are the whole story.
+    // unless there is no room for one, in which case the CMD_TIMEOUT_SECS
+    // timeout and the output cap are the whole story.
     let detach = if registry.has_room() {
         Detach::Job {
             registry: &registry,
@@ -7072,7 +7072,7 @@ impl Detach<'_> {
 /// Hand a running command to the registry as a job and return its id.
 ///
 /// The `launch` is built by the caller, because where the process group comes
-/// from is the caller's fact: one that has just been started (`detach: true`),
+/// from is the caller's fact: one that has just been started (`run_in_background: true`),
 /// or the one a foreground call was holding when it outlived
 /// `CMD_DETACH_AFTER` (see `jobs::Launch::held`).
 fn detach_now(
@@ -7363,7 +7363,7 @@ fn end_note(
 }
 
 /// What a command wrote, with no `$ {command}` echo: the tool call is already
-/// rendered from the assistant message that made it (`⚙ run_command …`), so
+/// rendered from the assistant message that made it (`⚙ shell …`), so
 /// printing it here again put the same command in the transcript twice — and,
 /// because tool results are stored, in the saved session twice as well.
 fn command_report(stdout: &str, stderr: &str) -> String {
@@ -7495,6 +7495,25 @@ fn command_arg(args: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// The `description` argument as the model wrote it: an optional one-line label
+/// that stands in for the raw command wherever the call is shown, and never
+/// reaches the shell. An absent, blank or non-string value is no label at all,
+/// so the display falls back to the command's own derived ask.
+fn description_arg(args: &Value) -> Option<String> {
+    args.get("description")
+        .and_then(Value::as_str)
+        .map(first_line)
+        .filter(|label| !label.trim().is_empty())
+}
+
+/// Whether the call asked for a job from the start: the current
+/// `run_in_background` key, or the old `detach` key kept as an alias for
+/// transcripts stored before the rename.
+fn background_requested(args: &Value) -> bool {
+    args.get("run_in_background").and_then(Value::as_bool) == Some(true)
+        || args.get("detach").and_then(Value::as_bool) == Some(true)
+}
+
 /// The `brief` argument as the model wrote it.
 fn brief_arg(args: &Value) -> Option<String> {
     args.get("brief")
@@ -7536,10 +7555,13 @@ fn read_args(args: &Value) -> String {
     if let Some(path) = path_arg(args) {
         return path;
     }
+    if let Some(description) = description_arg(args) {
+        return truncate(&description, 50);
+    }
     if let Some(command) = command_arg(args) {
         // The *first line*, with whitespace collapsed. Truncating the raw string
         // at 60 characters kept its newlines, so a heredoc turned a one-line
-        // label into several — `⚙ run_command cd …` followed by `import io`,
+        // label into several — `⚙ shell cd …` followed by `import io`,
         // `p = 'crates/…`, and so on. A label is one line by definition.
         return truncate(&first_line(&command), 50);
     }
@@ -7823,7 +7845,7 @@ pub enum Tone {
 /// result yet has no outcome at all; a failed call's outcome is one sentence for
 /// every tool ([`failure`]).
 ///
-/// **The duration.** A [`run_command`]'s report ends with the command's own end
+/// **The duration.** A [`shell`]'s report ends with the command's own end
 /// note, and an end note carries how long the command ran when that is worth a
 /// clause ([`end_note`]) — `[exit 0 after 5s]`. It is the one fact of a command
 /// the transcript could not otherwise carry: there is no wall clock in a stored
@@ -7888,7 +7910,7 @@ pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root: &Path) -
             let (outcome, measure) = usages_reading(ok);
             (usages_ask(args), outcome, measure, usages_details(ok))
         }
-        ToolName::RunCommand => {
+        ToolName::Shell => {
             let (outcome, measure) = command_reading(ok);
             let (ask, dir) = command_ask(args, root);
             cwd = dir;
@@ -8052,11 +8074,16 @@ fn usages_ask(args: &Value) -> String {
     }
 }
 
-/// A command's ask: the first line, whitespace collapsed, with the one `cd`
-/// that says where the line ran split off ([`strip_cd`]) and the output-shaping
-/// tail dropped — and the two flags that change what the call *is* appended,
-/// `· background` for a `detach`, `· exclusive` for an `exclusive`. It answers
-/// with the ask and the directory the `cd` named, where it named one of its own.
+/// A command's ask: the `description` the model gave, or the command's first
+/// line with the one `cd` that says where it ran split off ([`strip_cd`]) and
+/// the output-shaping tail dropped — and the two flags that change what the
+/// call *is* appended, `· background` for `run_in_background` (or its legacy
+/// `detach` alias), `· exclusive` for an `exclusive`. It answers with the ask
+/// and the directory the `cd` named, where it named one of its own.
+///
+/// The description is display-only: it replaces the command in the row the
+/// human reads and never reaches the shell, so the command's own `cd` still
+/// yields the cwd chip and the flags still say what the call is.
 ///
 /// Every command already runs with the workspace root as its cwd
 /// ([`run_shell`]), so `cd <root> && cargo test` asks for exactly what
@@ -8077,11 +8104,15 @@ fn command_ask(args: &Value, root: &Path) -> (String, Option<String>) {
         .map(|c| first_line(&c))
         .unwrap_or_default();
     let (cwd, rest) = strip_cd(&command, root);
-    let mut ask = strip_shaping(&rest);
-    for (flag, word) in [("detach", "background"), ("exclusive", "exclusive")] {
-        if args.get(flag).and_then(Value::as_bool) == Some(true) {
-            ask.push_str(&format!(" · {word}"));
-        }
+    let mut ask = match description_arg(args) {
+        Some(description) => description,
+        None => strip_shaping(&rest),
+    };
+    if background_requested(args) {
+        ask.push_str(" · background");
+    }
+    if args.get("exclusive").and_then(Value::as_bool) == Some(true) {
+        ask.push_str(" · exclusive");
     }
     (ask, cwd)
 }
@@ -9220,6 +9251,15 @@ mod tests {
         assert_eq!(summarize(&json!({"path": "a.rs"})), "a.rs");
         assert_eq!(summarize(&json!({"command": "ls -la"})), "ls -la");
         assert_eq!(
+            summarize(&json!({"command": "cargo test", "description": "run the suite"})),
+            "run the suite"
+        );
+        assert_eq!(
+            summarize(&json!({"command": "ls -la", "description": "  "})),
+            "ls -la",
+            "a blank description falls back to the command"
+        );
+        assert_eq!(
             summarize(&json!({"brief": "fix the parser"})),
             "fix the parser"
         );
@@ -9334,7 +9374,7 @@ mod tests {
                 &["declaration at crates/a.rs:12"],
             ),
             (
-                ToolName::RunCommand,
+                ToolName::Shell,
                 json!({"command": "cargo test"}),
                 "ok\nstill ok\n--- stderr ---\nwarning one\nwarning two\n[exit 0 after 5s]",
                 "cargo test",
@@ -9449,7 +9489,7 @@ mod tests {
             "a group header says `at 12`; the row builds the `file:line` pair out of every header",
         ),
         (
-            ToolName::RunCommand,
+            ToolName::Shell,
             "the stderr section's length is a number the payload never spells; the section's own rows are the payload",
         ),
         (
@@ -9511,7 +9551,7 @@ mod tests {
     #[test]
     fn a_call_with_no_result_yet_has_no_outcome() {
         let facts = digest(
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({"command": "cargo test"}),
             None,
             Path::new("/w"),
@@ -9648,15 +9688,8 @@ mod tests {
     #[test]
     fn the_ask_drops_the_output_shaping_tail() {
         let root = Path::new("/w");
-        let command = |command: &str| {
-            digest(
-                ToolName::RunCommand,
-                &json!({"command": command}),
-                None,
-                root,
-            )
-            .ask
-        };
+        let command =
+            |command: &str| digest(ToolName::Shell, &json!({"command": command}), None, root).ask;
         assert_eq!(command("cargo test 2>&1"), "cargo test");
         assert_eq!(command("cargo test 2>/dev/null"), "cargo test");
         assert_eq!(command("ls -la | head -5"), "ls -la");
@@ -9722,17 +9755,29 @@ mod tests {
             "\"Type::method\""
         );
         assert_eq!(ask(ToolName::Usages, json!({})), "");
-        // A detached command and an exclusive one are different events, and
+        // A background command and an exclusive one are different events, and
         // the flags that make them so are part of what the call is.
-        let detached = json!({"command": "cargo test", "detach": true});
+        let background = json!({"command": "cargo test", "run_in_background": true});
+        assert_eq!(ask(ToolName::Shell, background), "cargo test · background");
+        let legacy = json!({"command": "cargo test", "detach": true});
         assert_eq!(
-            ask(ToolName::RunCommand, detached),
-            "cargo test · background"
+            ask(ToolName::Shell, legacy),
+            "cargo test · background",
+            "the old detach key still lights the background chip"
         );
         let exclusive = json!({"command": "cargo test", "exclusive": true});
+        assert_eq!(ask(ToolName::Shell, exclusive), "cargo test · exclusive");
+        // A description replaces the raw command in the ask and keeps the
+        // chips that say how the call ran.
+        let described = json!({
+            "command": "cargo test 2>&1 | tail -20",
+            "description": "run the whole suite",
+            "run_in_background": true,
+            "exclusive": true
+        });
         assert_eq!(
-            ask(ToolName::RunCommand, exclusive),
-            "cargo test · exclusive"
+            ask(ToolName::Shell, described),
+            "run the whole suite · background · exclusive"
         );
     }
 
@@ -9777,7 +9822,7 @@ mod tests {
     fn a_capped_usages_row_says_its_counts_are_floors() {
         let result = "usages of `held` — 200 hits in 1 file (textual, word-boundary matching — \
                       not a compiler's answer)\n\nmany/held.txt — 200 hits\n  1  held\n  2  \
-                      held\n[mush: the first 200 hits — run_command (`rg -n -w`) reads the \
+                      held\n[mush: the first 200 hits — shell (`rg -n -w`) reads the \
                       rest]";
         let facts = digest(
             ToolName::Usages,
@@ -9877,7 +9922,7 @@ mod tests {
         .is_empty());
         // A command that wrote no stderr: there is no section to count.
         assert_eq!(
-            details(ToolName::RunCommand, json!({}), "out\n[exit 0]"),
+            details(ToolName::Shell, json!({}), "out\n[exit 0]"),
             Vec::<String>::new()
         );
         // A usages miss has no declaration to name, and a hit whose files
@@ -9966,7 +10011,7 @@ mod tests {
         // report's end note left out of the count.
         assert_eq!(
             details(
-                ToolName::RunCommand,
+                ToolName::Shell,
                 json!({}),
                 "ok\n--- stderr ---\nwarning one\nwarning two\n[exit 0]"
             ),
@@ -10011,14 +10056,7 @@ mod tests {
             "src/a.rs 1→40"
         );
 
-        let run = |command: &str| {
-            digest(
-                ToolName::RunCommand,
-                &json!({"command": command}),
-                None,
-                root,
-            )
-        };
+        let run = |command: &str| digest(ToolName::Shell, &json!({"command": command}), None, root);
         let command = |command: &str| run(command).ask;
         let cwd = |command: &str| run(command).cwd;
         // A `cd` that names the root — with or without its trailing slash, or as
@@ -10172,7 +10210,7 @@ mod tests {
     #[test]
     fn a_command_reading_reads_its_end_note() {
         let root = Path::new("/w");
-        let command = |result: &str| digest(ToolName::RunCommand, &json!({}), Some(result), root);
+        let command = |result: &str| digest(ToolName::Shell, &json!({}), Some(result), root);
         let verdict = |text: &str, tone: Tone| {
             Some(CallOutcome {
                 text: text.to_string(),
@@ -10259,7 +10297,7 @@ mod tests {
     fn a_trimmed_payload_wears_a_plus() {
         let root = Path::new("/w");
         let measure =
-            |result: &str| digest(ToolName::RunCommand, &json!({}), Some(result), root).measure;
+            |result: &str| digest(ToolName::Shell, &json!({}), Some(result), root).measure;
         let cut = "three lines here\n[exit 0]\n[mush: output truncated at 4096 bytes — rerun it \
                    narrower (rg, head, a smaller path) to see the rest]";
         assert_eq!(
@@ -10419,6 +10457,11 @@ mod tests {
         assert_eq!(
             summarize_args(r#"{"command":"cat log\u001b[2J\u001b[H"}"#),
             "cat log"
+        );
+        assert_eq!(
+            summarize_args(r#"{"command":"echo hi","description":"say\u001b[2Jhi"}"#),
+            "sayhi",
+            "the description is defanged like every other model argument"
         );
         assert_eq!(
             summarize_args(r#"{"brief":"do\u0007 this\rplease"}"#),
@@ -13271,7 +13314,7 @@ mod tests {
         // And the compact log reads `2s` back out of that note: the clean end
         // is not news, the time it took is.
         let facts = digest(
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({"command": "true"}),
             Some(&report),
             Path::new("/w"),
@@ -13434,7 +13477,7 @@ mod tests {
 
     /// One turn's results share the room under the ceiling.
     ///
-    /// A `run_command` batch is unbounded in count, and a per-result cap is no
+    /// A `shell` batch is unbounded in count, and a per-result cap is no
     /// bound on the batch: four results each answering to `Config::cmd_cap` add
     /// four fifths of the budget to a transcript with a fifth of room, so the
     /// request that carries them goes out over the window — or, on a transcript
@@ -13468,7 +13511,7 @@ mod tests {
                         .map(|(index, command)| {
                             tool_call(
                                 &format!("c{}", index + 1),
-                                "run_command",
+                                "shell",
                                 json!({ "command": command }),
                             )
                         })
@@ -13710,7 +13753,7 @@ mod tests {
                         .map(|n| {
                             tool_call(
                                 &format!("c{n}"),
-                                "run_command",
+                                "shell",
                                 json!({ "command": format!("check {n}") }),
                             )
                         })
@@ -13911,7 +13954,7 @@ mod tests {
                     role: "assistant".into(),
                     tool_calls: Some(vec![tool_call(
                         "c1",
-                        "run_command",
+                        "shell",
                         json!({ "command": "check" }),
                     )]),
                     ..Default::default()
@@ -14432,8 +14475,7 @@ mod tests {
         assert_eq!(edited, "edited src/new.rs");
 
         // And the contrast: the shell is what the lock refuses.
-        let refused =
-            call(ToolName::RunCommand, json!({ "command": "cat src/lib.rs" })).unwrap_err();
+        let refused = call(ToolName::Shell, json!({ "command": "cat src/lib.rs" })).unwrap_err();
         assert!(
             refused.text().contains("holds the machine"),
             "{}",
@@ -15497,7 +15539,7 @@ mod tests {
             miss.contains("1 file was skipped (binary or over 2 MB)"),
             "a miss never reads as `the symbol is not here` while a file was skipped: {miss}"
         );
-        assert!(miss.contains("run_command"), "names the road: {miss}");
+        assert!(miss.contains("shell"), "names the road: {miss}");
 
         // The cap of 200 is reached by one file: the group keeps the rows the
         // cap pays for, the note names the road that prints the rest, and the
@@ -15520,8 +15562,8 @@ mod tests {
         assert!(capped.contains("[mush: output truncated at "), "{capped}");
         assert!(
             capped.contains(
-                "[mush: the first 200 hits — run_command (`rg -n -w`) reads the rest; 1 file \
-                 was skipped (binary or over 2 MB); run_command (`rg`) reads it]"
+                "[mush: the first 200 hits — shell (`rg -n -w`) reads the rest; 1 file \
+                 was skipped (binary or over 2 MB); shell (`rg`) reads it]"
             ),
             "{capped}"
         );
@@ -15579,7 +15621,7 @@ mod tests {
 
     /// The whole read is capped, and the cap is said the same way whichever road
     /// asks: `read_file` refuses a file past [`READ_FILE_CAP`] from the stat,
-    /// naming `run_command` as the road to a part of it, and `write_file` over
+    /// naming `shell` as the road to a part of it, and `write_file` over
     /// the same file still lands — its answer carries no line count, because
     /// counting the old file would be the whole read the cap just refused
     /// (finding B5: the old road read a 33 MiB file whole to count it and a
@@ -15595,10 +15637,7 @@ mod tests {
 
         let refused = actor.ws.read_file("big.log").unwrap_err();
         assert!(refused.contains("past the 32 MB cap"), "{refused}");
-        assert!(
-            refused.contains("run_command"),
-            "the road that works: {refused}"
-        );
+        assert!(refused.contains("shell"), "the road that works: {refused}");
         assert_eq!(actor.ws.line_count("big.log"), LineCount::More);
 
         let mut state = ActorState::default();
@@ -15627,7 +15666,7 @@ mod tests {
     /// bytes were gone (finding B6; measured: after a one-line edit the file
     /// held `239, 191, 189` where `233` had been). The edit now refuses before
     /// reading out the loss, names the file, the offset and the road (`iconv`
-    /// through `run_command`), and leaves every byte as it was. The positive
+    /// through `shell`), and leaves every byte as it was. The positive
     /// twin: a valid UTF-8 file with multi-byte characters still edits.
     #[test]
     fn a_non_utf8_file_is_not_edited_through_a_lossy_read() {
@@ -15654,7 +15693,7 @@ mod tests {
             "where the decode stopped: {refused}"
         );
         assert!(
-            refused.contains("iconv") && refused.contains("run_command"),
+            refused.contains("iconv") && refused.contains("shell"),
             "the roads that still work: {refused}"
         );
         assert_eq!(
@@ -16452,8 +16491,8 @@ mod tests {
             let started = exec_tool(
                 &actor,
                 &mut state,
-                ToolName::RunCommand,
-                &json!({ "command": command, "detach": true }),
+                ToolName::Shell,
+                &json!({ "command": command, "run_in_background": true }),
                 &cancel,
             )
             .unwrap();
@@ -16585,8 +16624,8 @@ mod tests {
         let started = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
-            &json!({ "command": "npm run dev", "detach": true }),
+            ToolName::Shell,
+            &json!({ "command": "npm run dev", "run_in_background": true }),
             &cancel,
         )
         .unwrap();
@@ -16937,11 +16976,7 @@ mod tests {
                 .says("answered the human")
                 // The child: really block, then report.
                 .when(|asked: &Asked| asked.depth() == Some(1) && !asked.saw("released"))
-                .calls(vec![tool_call(
-                    "k0",
-                    "run_command",
-                    json!({ "command": block }),
-                )])
+                .calls(vec![tool_call("k0", "shell", json!({ "command": block }))])
                 .when(|asked: &Asked| asked.depth() == Some(1))
                 .says("gate opened"),
         );
@@ -17039,7 +17074,7 @@ mod tests {
 
     /// A reply cut off at the token cap is not a result, but it is usually a
     /// *too big* answer rather than a broken model (a whole file in one
-    /// `run_command`, or a long reasoning pass). The run must not die on it: it
+    /// `shell`, or a long reasoning pass). The run must not die on it: it
     /// answers the dangling calls, asks for smaller steps, and carries on.
     #[test]
     fn a_cut_off_reply_is_answered_with_smaller_steps() {
@@ -17047,14 +17082,11 @@ mod tests {
             Scripted::new()
                 // The first reply is cut off mid-tool-call: the half-written
                 // call it started must never run.
-                .cut_off_call(
-                    "run_command",
-                    "{\"command\": \"cat > big.rs <<'EOF'\\nfn main(",
-                )
+                .cut_off_call("shell", "{\"command\": \"cat > big.rs <<'EOF'\\nfn main(")
                 // The model then does as it was told, in smaller pieces.
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "cat > big.rs <<'EOF'\nfn main() {}\nEOF" }),
                 )])
                 .says("wrote it in one small piece"),
@@ -17113,8 +17145,8 @@ mod tests {
         let scripted = Arc::new(
             Scripted::new()
                 .calls(vec![
-                    tool_call("", "run_command", json!({ "command": "true" })),
-                    tool_call("dup", "run_command", json!({ "command": "true" })),
+                    tool_call("", "shell", json!({ "command": "true" })),
+                    tool_call("dup", "shell", json!({ "command": "true" })),
                     tool_call("dup", "edit_file", json!({ "path": "missing.rs" })),
                 ])
                 .says("done"),
@@ -17180,7 +17212,7 @@ mod tests {
                         reasoning_content: Some(reasoning.into()),
                         tool_calls: Some(vec![tool_call(
                             "c0",
-                            "run_command",
+                            "shell",
                             json!({ "command": "printf hi > note.txt" }),
                         )]),
                         ..Default::default()
@@ -17383,7 +17415,7 @@ mod tests {
         let mut assistant = Message::assistant("");
         assistant.tool_calls = Some(vec![tool_call(
             "c0",
-            "run_command",
+            "shell",
             json!({ "command": "printf x > secret.txt" }),
         )]);
         let scripted = Arc::new(Scripted::new().finishing(assistant, "content_filter"));
@@ -17445,11 +17477,7 @@ mod tests {
     fn the_runs_usage_adds_up_over_its_calls() {
         let scripted = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c1",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c1", "shell", json!({ "command": "ls" }))])
                 .with_usage(1_100, 11, 1_111)
                 .says("done")
                 // The same server, not reporting a total this time.
@@ -17479,11 +17507,7 @@ mod tests {
     fn a_reply_carrying_u64_max_saturates_the_run_usage_instead_of_panicking() {
         let scripted = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c1",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c1", "shell", json!({ "command": "ls" }))])
                 .with_usage(u64::MAX, u64::MAX, u64::MAX)
                 .says("done")
                 .with_usage(u64::MAX, u64::MAX, u64::MAX),
@@ -17512,11 +17536,7 @@ mod tests {
     fn a_run_invents_a_saturated_total_when_a_reply_omits_one() {
         let scripted = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c1",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c1", "shell", json!({ "command": "ls" }))])
                 .with_usage(u64::MAX, u64::MAX, u64::MAX)
                 .says("done")
                 // The total is left out of this one, so the line invents it.
@@ -17621,11 +17641,7 @@ mod tests {
     fn a_cancelled_run_still_reports_what_the_endpoint_counted() {
         let scripted = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c1",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c1", "shell", json!({ "command": "ls" }))])
                 .with_usage(4_040, 0, 4_040)
                 .cancels(),
         );
@@ -17739,7 +17755,7 @@ mod tests {
                 .cut_off("two")
                 .calls(vec![tool_call(
                     "w",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'a small piece' > piece.txt" }),
                 )])
                 .cut_off("three")
@@ -18047,11 +18063,11 @@ mod tests {
                 .calls(vec![
                     tool_call(
                         "c1",
-                        "run_command",
+                        "shell",
                         json!({ "command": "touch started; i=0; while [ ! -f go ] && \
                             [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done" }),
                     ),
-                    tool_call("c2", "run_command", json!({ "command": "true" })),
+                    tool_call("c2", "shell", json!({ "command": "true" })),
                 ])
                 // The turn after that boundary: the model reads what it said.
                 .when(|asked: &Asked| asked.depth().is_none() && asked.saw("was reaped"))
@@ -18325,8 +18341,8 @@ mod tests {
     /// job, and the lock goes with it: the tool call is over, the benchmark is
     /// not. The release that ends every foreground call must not clear the
     /// claim its own new job has just taken — which is exactly what it did,
-    /// silently, while `detach: true` (which returns before that release) kept
-    /// it. The two paths have to agree.
+    /// silently, while `run_in_background: true` (which returns before that
+    /// release) kept it. The two paths have to agree.
     #[test]
     fn an_auto_detached_exclusive_command_keeps_the_machine() {
         let machine = Arc::new(ScriptedMachine::new().runs(Script::hangs()));
@@ -18338,7 +18354,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench", "exclusive": true }),
             &cancel,
         )
@@ -18347,7 +18363,7 @@ mod tests {
         assert_eq!(
             actor.ctx.registry.held(),
             Some((7, "cargo bench".to_string(), Some(JobId(1)))),
-            "the job holds the machine, not just its first sixty seconds"
+            "the job holds the machine, not just its first ten seconds"
         );
 
         // A sibling is refused, and told who has it — the whole point of the
@@ -18392,7 +18408,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench", "exclusive": true }),
             &cancel,
         )
@@ -18426,7 +18442,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench", "exclusive": true }),
             &cancel,
         )
@@ -18440,7 +18456,7 @@ mod tests {
         let refused = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench --other", "exclusive": true }),
             &cancel,
         )
@@ -18505,7 +18521,7 @@ mod tests {
             exec_tool(
                 &actor,
                 &mut state,
-                ToolName::RunCommand,
+                ToolName::Shell,
                 &json!({ "command": command, "exclusive": true }),
                 &cancel,
             )
@@ -18563,7 +18579,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench", "exclusive": true }),
             &cancel,
         )
@@ -18574,7 +18590,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "git diff" }),
             &cancel,
         )
@@ -18651,7 +18667,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo test" }),
             &cancel,
         )
@@ -18684,7 +18700,7 @@ mod tests {
         let refused = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo test" }),
             &cancel,
         )
@@ -18725,7 +18741,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "git diff" }),
             &cancel,
         )
@@ -19027,7 +19043,7 @@ mod tests {
     }
 
     /// The job twin of the child road above, and the shape a model actually
-    /// writes: `[run_command{detach:true}, wait]`. A job that ends while the
+    /// writes: `[shell{run_in_background:true}, wait]`. A job that ends while the
     /// wait is in flight has its line *recorded* by the mid-call poll
     /// (`drain_signals` → `note_job`) and folded only at the next message
     /// boundary, so it is a result nobody has read — and the machine gate must
@@ -19138,7 +19154,7 @@ mod tests {
         let refused = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "cargo bench", "exclusive": true }),
             &cancel,
         )
@@ -19191,7 +19207,7 @@ mod tests {
             let refused = exec_tool(
                 &actor,
                 &mut state,
-                ToolName::RunCommand,
+                ToolName::Shell,
                 &json!({ "command": "cargo bench", "exclusive": wrong }),
                 &cancel,
             )
@@ -19216,40 +19232,104 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// A wrongly-typed `detach` is refused, never read as false: `detach:
-    /// "yes"` used to become a foreground call — a sixty-second block, and for
-    /// anything longer the 120 s kill `detach` promises not to apply (finding
-    /// A7). The refusal names the field and the shape it wants, and nothing is
-    /// started.
+    /// A wrongly-typed `run_in_background` is refused, never read as false —
+    /// and the old `detach` alias follows the same rule: `detach: "yes"` used
+    /// to become a foreground call — a CMD_DETACH_AFTER block, and for
+    /// anything longer the CMD_TIMEOUT_SECS kill it promises not to apply
+    /// (finding A7). The refusal names the field and the shape it wants, and
+    /// nothing is started.
     #[test]
-    fn a_wrongly_typed_detach_is_refused_not_read_as_foreground() {
+    fn a_wrongly_typed_background_flag_is_refused_not_read_as_foreground() {
         let clock = Arc::new(Advanceable::new());
         let machine = Arc::new(ScriptedMachine::new());
-        let (actor, _mailbox) = scripted_tools_actor("detach-wrong-type", machine.clone(), clock);
+        let (actor, _mailbox) =
+            scripted_tools_actor("background-wrong-type", machine.clone(), clock);
         let mut state = ActorState::default();
         let cancel = Arc::new(AtomicBool::new(false));
 
-        for wrong in [json!("yes"), json!(1), json!([])] {
-            let refused = exec_tool(
-                &actor,
-                &mut state,
-                ToolName::RunCommand,
-                &json!({ "command": "serve", "detach": wrong }),
-                &cancel,
-            )
-            .unwrap_err();
-            let ToolError::Failed(why) = refused else {
-                panic!("a wrongly-typed argument is a failed call");
-            };
-            assert!(
-                why.contains("`detach` must be true or false"),
-                "the model is told what to fix: {why}"
-            );
+        for key in ["run_in_background", "detach"] {
+            for wrong in [json!("yes"), json!(1), json!([])] {
+                let refused = exec_tool(
+                    &actor,
+                    &mut state,
+                    ToolName::Shell,
+                    &json!({ "command": "serve", key: wrong }),
+                    &cancel,
+                )
+                .unwrap_err();
+                let ToolError::Failed(why) = refused else {
+                    panic!("a wrongly-typed argument is a failed call");
+                };
+                assert!(
+                    why.contains(&format!("`{key}` must be true or false")),
+                    "the model is told what to fix: {why}"
+                );
+            }
         }
         assert!(
             machine.spawned().is_empty(),
-            "no foreground call took the detach's place: {:?}",
+            "no foreground call took the background flag's place: {:?}",
             machine.spawned()
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// The old `detach` key is an alias for `run_in_background`: a call stored
+    /// in an old transcript still starts a job at once rather than becoming a
+    /// foreground command.
+    #[test]
+    fn the_old_detach_key_is_read_as_run_in_background() {
+        let machine = Arc::new(ScriptedMachine::new().runs(Script::hangs()));
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor("detach-alias", machine.clone(), clock);
+        let mut state = ActorState::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let started = exec_tool(
+            &actor,
+            &mut state,
+            ToolName::Shell,
+            &json!({ "command": "npm run dev", "detach": true }),
+            &cancel,
+        )
+        .unwrap();
+        assert!(started.contains("detached as #c1"), "{started}");
+        assert_eq!(actor.ctx.registry.running(), 1, "it started as a job");
+        actor.ctx.registry.kill_all();
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// A `description` is display-only: it stands in for the raw command in
+    /// the ask and the label, is sanitized like any model text, and never
+    /// changes what runs — the spawned command is the `command` alone.
+    #[test]
+    fn a_description_labels_the_call_without_changing_what_runs() {
+        let machine = Arc::new(ScriptedMachine::new().runs(Script::exits(0).says("ok")));
+        let clock = Arc::new(Advanceable::new());
+        let (actor, _mailbox) = scripted_tools_actor("description", machine.clone(), clock);
+        let mut state = ActorState::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let args = json!({
+            "command": "echo hi",
+            "description": "say hi\u{1b}[2J"
+        });
+
+        let report = exec_tool(&actor, &mut state, ToolName::Shell, &args, &cancel).unwrap();
+        assert!(report.contains("ok"), "{report}");
+        assert_eq!(
+            machine.spawned(),
+            vec!["echo hi".to_string()],
+            "the description is not part of the command"
+        );
+        assert_eq!(
+            summarize(&args),
+            "say hi",
+            "the label is the description, sanitized"
+        );
+        assert_eq!(
+            digest(ToolName::Shell, &args, Some(&report), actor.ws.root()).ask,
+            "say hi",
+            "the digest ask is the description, sanitized"
         );
         let _ = fs::remove_dir_all(actor.ws.root());
     }
@@ -19269,7 +19349,7 @@ mod tests {
         let refused = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": 7 }),
             &cancel,
         )
@@ -19304,8 +19384,8 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
-            &json!({ "command": "cargo bench", "detach": true }),
+            ToolName::Shell,
+            &json!({ "command": "cargo bench", "run_in_background": true }),
             &cancel,
         )
         .unwrap();
@@ -19344,8 +19424,8 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
-            &json!({ "command": "npm run dev", "detach": true }),
+            ToolName::Shell,
+            &json!({ "command": "npm run dev", "run_in_background": true }),
             &cancel,
         )
         .unwrap();
@@ -19382,22 +19462,24 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// `detach: true` asks for a job from the start, which is what a server
-    /// needs: waiting sixty seconds to be told `npm run dev` started is not an
-    /// answer. The job is then visible, and stoppable, through its own tools.
+    /// `run_in_background: true` asks for a job from the start, which is what a
+    /// server needs: waiting out CMD_DETACH_AFTER to be told `npm run dev`
+    /// started is not an answer. The job is then visible, and stoppable,
+    /// through its own tools.
     #[test]
-    fn detach_true_returns_at_once_and_the_job_tools_see_it() {
+    fn run_in_background_true_returns_at_once_and_the_job_tools_see_it() {
         let machine = Arc::new(ScriptedMachine::new().runs(Script::hangs()));
         let clock = Arc::new(Advanceable::new());
-        let (actor, _mailbox) = scripted_tools_actor("detach-now", machine.clone(), clock.clone());
+        let (actor, _mailbox) =
+            scripted_tools_actor("background-now", machine.clone(), clock.clone());
         let mut state = ActorState::default();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut call =
             |tool: ToolName, args: Value| exec_tool(&actor, &mut state, tool, &args, &cancel);
 
         let started = call(
-            ToolName::RunCommand,
-            json!({ "command": "npm run dev", "detach": true }),
+            ToolName::Shell,
+            json!({ "command": "npm run dev", "run_in_background": true }),
         )
         .unwrap();
         assert!(started.contains("detached as #c1"), "{started}");
@@ -19429,7 +19511,7 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// A foreground `run_command` is *one* command. It used to be two: the tool
+    /// A foreground `shell` is *one* command. It used to be two: the tool
     /// box spawned a process to hand to the registry and the foreground path
     /// spawned its own, so every side-effecting command (a `git` write, an `rm`,
     /// a migration) ran twice — and the first copy belonged to nobody, so
@@ -19444,7 +19526,7 @@ mod tests {
     /// a file on disk was written once — is not expressible without one; the
     /// spawn count is the same fact one layer up.
     #[test]
-    fn a_foreground_run_command_reports_one_run_once() {
+    fn a_foreground_shell_reports_one_run_once() {
         let machine = Arc::new(ScriptedMachine::new().runs(Script::exits(0).says("hit")));
         let clock = Arc::new(Advanceable::new());
         let (actor, _mailbox) = scripted_tools_actor("run-once", machine.clone(), clock);
@@ -19454,7 +19536,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "echo hit" }),
             &cancel,
         )
@@ -19481,7 +19563,7 @@ mod tests {
     /// killed it and *how* the watcher learned of it.
     #[test]
     fn the_three_ways_a_foreground_command_ends_are_not_confusable() {
-        let minute = Duration::from_secs(60);
+        let timeout = Duration::from_secs(CMD_TIMEOUT_SECS);
         let zero = Duration::ZERO;
         // A kill from outside the watcher: the process died of a signal, and
         // that is a cancel — not `[killed by signal 9]`, which is the kill's
@@ -19524,38 +19606,44 @@ mod tests {
         // — and the nameless end a platform with no exit status produces, which
         // no unix child can (refactor R15, finding H26).
         let notes = vec![
-            end_note(&Ended::Exited(0), minute, true, mush_core::CMD_CAP, zero),
-            end_note(&Ended::Signalled(9), minute, true, mush_core::CMD_CAP, zero),
+            end_note(&Ended::Exited(0), timeout, true, mush_core::CMD_CAP, zero),
+            end_note(
+                &Ended::Signalled(9),
+                timeout,
+                true,
+                mush_core::CMD_CAP,
+                zero,
+            ),
             end_note(
                 &Ended::Stopped(jobs::Stopped::TimedOut),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 zero,
             ),
             end_note(
                 &Ended::Stopped(jobs::Stopped::Cancelled),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 zero,
             ),
             end_note(
                 &Ended::Stopped(jobs::Stopped::TooMuchOutput),
-                minute,
+                timeout,
                 true,
                 4_096,
                 zero,
             ),
             end_note(
                 &Ended::Stopped(jobs::Stopped::RanTooLong),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 zero,
             ),
-            end_note(&Ended::Detached, minute, true, mush_core::CMD_CAP, zero),
-            end_note(&Ended::Unknown, minute, true, mush_core::CMD_CAP, zero),
+            end_note(&Ended::Detached, timeout, true, mush_core::CMD_CAP, zero),
+            end_note(&Ended::Unknown, timeout, true, mush_core::CMD_CAP, zero),
         ];
         let mut unique = notes.clone();
         unique.sort();
@@ -19570,7 +19658,11 @@ mod tests {
             notes[1], "[killed by signal 9]",
             "a signal death is not an exit code"
         );
-        assert!(notes[2].starts_with("[timed out after 60s"), "{}", notes[2]);
+        assert!(
+            notes[2].starts_with("[timed out after 120s"),
+            "{}",
+            notes[2]
+        );
         assert_eq!(notes[3], "[cancelled]");
         assert!(
             notes[4].starts_with("[killed: output passed"),
@@ -19591,7 +19683,7 @@ mod tests {
         // was the reason.
         let full = end_note(
             &Ended::Stopped(jobs::Stopped::TimedOut),
-            minute,
+            timeout,
             false,
             mush_core::CMD_CAP,
             zero,
@@ -19606,7 +19698,7 @@ mod tests {
         assert_eq!(
             end_note(
                 &Ended::Exited(0),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 Duration::from_millis(5_600),
@@ -19616,7 +19708,7 @@ mod tests {
         assert_eq!(
             end_note(
                 &Ended::Signalled(9),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 Duration::from_secs(125),
@@ -19626,7 +19718,7 @@ mod tests {
         assert_eq!(
             end_note(
                 &Ended::Stopped(jobs::Stopped::Cancelled),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 Duration::from_millis(999),
@@ -19639,7 +19731,7 @@ mod tests {
         assert!(
             !end_note(
                 &Ended::Stopped(jobs::Stopped::TimedOut),
-                minute,
+                timeout,
                 true,
                 mush_core::CMD_CAP,
                 Duration::from_secs(90),
@@ -19655,7 +19747,7 @@ mod tests {
     /// killed it. The kill is the registry's, the same call `App::drop` makes.
     ///
     /// The real clock here on purpose: the watcher sleeps ten milliseconds a
-    /// poll, so the test has the whole sixty-second detach window to land its
+    /// poll, so the test has the whole ten-second detach window to land its
     /// kill, and the command dies within one poll of it. No fake-clock race
     /// against a deadline nobody is testing.
     #[test]
@@ -19672,7 +19764,7 @@ mod tests {
             exec_tool(
                 &actor,
                 &mut state,
-                ToolName::RunCommand,
+                ToolName::Shell,
                 &json!({ "command": "make" }),
                 &cancel,
             )
@@ -19712,7 +19804,7 @@ mod tests {
         );
     }
 
-    /// `Stop` cancels the work in flight, and a `run_command` the agent is
+    /// `Stop` cancels the work in flight, and a `shell` the agent is
     /// waiting on *is* work in flight (§5.5). The kill reaches the command the
     /// same way it reaches a job — the registry's `kill_owned`, through the
     /// same slot the call is held in — and the model is told the command was
@@ -19731,7 +19823,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "make" }),
             &cancel,
         )
@@ -19767,7 +19859,7 @@ mod tests {
             exec_tool(
                 &actor,
                 &mut state,
-                ToolName::RunCommand,
+                ToolName::Shell,
                 &json!({ "command": command }),
                 &cancel,
             )
@@ -19793,11 +19885,11 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// The same fact without a subprocess: a foreground `run_command` asks the
+    /// The same fact without a subprocess: a foreground `shell` asks the
     /// machine for one job. The fake machine refuses to invent a script for a
     /// second spawn, so a double start fails loudly rather than silently.
     #[test]
-    fn a_foreground_run_command_spawns_one_job() {
+    fn a_foreground_shell_spawns_one_job() {
         let machine = Arc::new(ScriptedMachine::new().runs(Script::exits(0).says("ok")));
         let clock = Arc::new(Advanceable::new());
         let (actor, _mailbox) = scripted_tools_actor("one-spawn", machine.clone(), clock);
@@ -19807,7 +19899,7 @@ mod tests {
         let report = exec_tool(
             &actor,
             &mut state,
-            ToolName::RunCommand,
+            ToolName::Shell,
             &json!({ "command": "make" }),
             &cancel,
         )
@@ -19853,8 +19945,8 @@ mod tests {
         let mut call =
             |tool: ToolName, args: Value| exec_tool(&actor, &mut state, tool, &args, &cancel);
         let started = call(
-            ToolName::RunCommand,
-            json!({ "command": "npm run dev", "detach": true }),
+            ToolName::Shell,
+            json!({ "command": "npm run dev", "run_in_background": true }),
         )
         .unwrap();
         assert!(started.contains("detached as #c1"), "{started}");
@@ -20041,17 +20133,9 @@ mod tests {
         let gate = Arc::new(Gate::new());
         let scripted = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c1",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c1", "shell", json!({ "command": "ls" }))])
                 .held(gate.clone())
-                .calls(vec![tool_call(
-                    "c2",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c2", "shell", json!({ "command": "ls" }))])
                 .says("read it"),
         );
         let events = Recorder::new();
@@ -20179,7 +20263,7 @@ mod tests {
             Scripted::new()
                 .calls(vec![tool_call(
                     "call_1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf hello > note.txt" }),
                 )])
                 .says("wrote note.txt"),
@@ -20226,7 +20310,7 @@ mod tests {
 
     /// The human's report, at the actor: a tool finished and the model was
     /// asked again, but nothing said the tool was over — the row and the foot
-    /// kept `run_command …`, the label of work that had already exited, through
+    /// kept `shell …`, the label of work that had already exited, through
     /// the whole model call. The actor now announces the model's turn at the
     /// one place a request goes out, after the tool's own result and before the
     /// ask; the second reply is held, so the moment the assertion reads is
@@ -20239,7 +20323,7 @@ mod tests {
             Scripted::new()
                 .calls(vec![tool_call(
                     "call_1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf hello > note.txt" }),
                 )])
                 .held(gate.clone())
@@ -20275,9 +20359,8 @@ mod tests {
         // The tool's label before the tool ran, then its result, then the
         // model's turn: the order those three have to arrive in for the row to
         // never claim a finished tool is still working.
-        let label = at(
-            |event| matches!(event, AgentEvent::Status(what) if what.starts_with("run_command")),
-        );
+        let label =
+            at(|event| matches!(event, AgentEvent::Status(what) if what.starts_with("shell")));
         let result =
             at(|event| matches!(event, AgentEvent::Message(message) if message.role == "tool"));
         let thinkings: Vec<usize> = recorded
@@ -20338,11 +20421,7 @@ mod tests {
     fn a_childs_result_reaches_a_parent_that_keeps_calling_tools() {
         let model = Arc::new(
             Scripted::new()
-                .calls(vec![tool_call(
-                    "c0",
-                    "run_command",
-                    json!({ "command": "ls" }),
-                )])
+                .calls(vec![tool_call("c0", "shell", json!({ "command": "ls" }))])
                 .says("all done"),
         );
         let (actor, _events, mailbox) = scripted_actor("child-done-mid-batch", &model);
@@ -20698,7 +20777,7 @@ mod tests {
                 .held(gate.clone())
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'isolated work' > iso.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1))
@@ -20917,7 +20996,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'kept work' > kept.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("kept.txt"))
@@ -21238,7 +21317,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'kept' > kept.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1))
@@ -21327,7 +21406,7 @@ mod tests {
     ///
     /// Returns the repository, the recorded events, and the *live* child's
     /// mailbox, so a test can do what the commands do and then nudge it. The
-    /// child's script answers the nudge with a `run_command` that writes
+    /// child's script answers the nudge with a `shell` that writes
     /// `extra.txt`, so a test that forgot to land the worktree would see the
     /// file really written.
     fn finished_isolated_child(label: &str) -> (Scratch, Arc<Recorder>, Sender<AgentMsg>) {
@@ -21337,7 +21416,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1) && !asked.saw("wrote iso.txt"))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'isolated work' > iso.txt" }),
                 )])
                 // The nudge turn: only ever reached if the worktree-nudge is
@@ -21345,7 +21424,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("write extra.txt"))
                 .calls(vec![tool_call(
                     "c2",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf phantom > extra.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1))
@@ -21653,7 +21732,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("carry on"))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'resumed\\n' > resumed.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("carry on"))
@@ -21768,7 +21847,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("carry on"))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'resumed\\n' > resumed.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1) && asked.saw("carry on"))
@@ -22063,7 +22142,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(2) && !asked.saw("wrote deep.txt"))
                 .calls(vec![tool_call(
                     "c2",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'deep work' > deep.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(2))
@@ -22179,7 +22258,7 @@ mod tests {
                 .when(|asked: &Asked| asked.depth() == Some(1) && !asked.saw("wrote iso.txt"))
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'isolated work' > iso.txt" }),
                 )])
                 .when(|asked: &Asked| asked.depth() == Some(1))
@@ -22833,7 +22912,7 @@ mod tests {
                 .held(gate.clone())
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'worth folding' > note.txt" }),
                 )])
                 .when(|asked: &Asked| asked.saw(COMPACT_INSTRUCTION))
@@ -22916,7 +22995,7 @@ mod tests {
                 .held(gate.clone())
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'worth folding' > note.txt" }),
                 )])
                 .when(|asked: &Asked| asked.saw(COMPACT_INSTRUCTION))
@@ -22982,7 +23061,7 @@ mod tests {
                 .says(summary)
                 .calls(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     json!({ "command": "printf 'written after the fold' > after.txt" }),
                 )])
                 .says("done"),
@@ -23207,11 +23286,7 @@ mod tests {
         .tx;
         let calls = |id: &str| Message {
             role: "assistant".to_string(),
-            tool_calls: Some(vec![tool_call(
-                id,
-                "run_command",
-                json!({ "command": "true" }),
-            )]),
+            tool_calls: Some(vec![tool_call(id, "shell", json!({ "command": "true" }))]),
             ..Default::default()
         };
         // No `Run` first: this is the actor a restart leaves behind, and the
@@ -23717,12 +23792,12 @@ mod tests {
         let mut last = String::new();
         let mut repeats = 0usize;
         for _ in 0..LOOP_ROUNDS + 3 {
-            count_round(&mut last, &mut repeats, "run_command:{}", true);
+            count_round(&mut last, &mut repeats, "shell:{}", true);
         }
         assert_eq!(repeats, 0, "refusals never accumulate");
         // The same batch that actually ran does accumulate and trips the guard.
         for _ in 0..LOOP_ROUNDS {
-            count_round(&mut last, &mut repeats, "run_command:{}", false);
+            count_round(&mut last, &mut repeats, "shell:{}", false);
         }
         assert_eq!(repeats, LOOP_ROUNDS, "a real repeat still trips it");
         // A `wait` that slept is the other round that did nothing: the model is
@@ -23817,7 +23892,7 @@ mod tests {
         for _ in 0..LOOP_ROUNDS + 1 {
             scripted = scripted.calls(vec![tool_call(
                 "call",
-                "run_command",
+                "shell",
                 json!({ "command": "printf same > same.txt" }),
             )]);
         }

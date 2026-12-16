@@ -67,7 +67,7 @@ window and works even while another agent holds the machine; `outline` sketches
 a file's declarations without spending the window on its text; `write_file`
 creates or replaces a whole file; `list_files` lists the files under a path, one
 per line; `usages` answers who mentions a symbol as a word, grouped by file),
-`run_command` is the shell for everything else (git, tests, builds, and `rg`
+`shell` is the shell for everything else (git, tests, builds, and `rg`
 for text search), `spawn_agent` delegates, and `status`, `control` and `wait`
 manage the agents and jobs it starts. The schemas are
 `crates/mush-core/src/prompt.rs`; the manual's §3 lists them.

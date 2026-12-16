@@ -1,6 +1,6 @@
 //! The shell seam: starting a command, and watching one.
 //!
-//! `run_command` asks a running command exactly three questions — has it
+//! `shell` asks a running command exactly three questions — has it
 //! ended, how much has it written, what did it write — and performs exactly one
 //! action on it: stop it — the process group it was given, and everything still
 //! in it. The group is the reach, because the group is the thing mush can
@@ -250,7 +250,7 @@ pub trait Machine: Send + Sync {
 /// work by the time it closes.
 ///
 /// [`Shell::spawn`] is the one door every command mush runs passes through — a
-/// `run_command`, a `detach: true` job, a foreground call handed to the
+/// `shell`, a `run_in_background: true` job, a foreground call handed to the
 /// registry, the human's own command — so the priority is set there and
 /// nowhere else, and the fact holds for every one of them at once.
 const CHILD_NICE: i32 = 10;
@@ -270,7 +270,7 @@ const CHILD_NICE: i32 = 10;
 ///
 /// The priority is set on this spawn alone (the constant's doc has the
 /// reasons), and this is the one door every command mush runs passes through:
-/// a `run_command`, a `detach: true` job, a foreground call handed to the
+/// a `shell`, a `run_in_background: true` job, a foreground call handed to the
 /// registry, the human's own command.
 ///
 /// A command sees the environment the human's own shell would have handed it —
@@ -286,7 +286,7 @@ pub struct Shell;
 impl Machine for Shell {
     fn spawn(&self, cmd: &ShellCommand) -> Result<Box<dyn Job>, String> {
         // The whole-disk walk guard, before anything exists: every command
-        // mush starts comes through here — a `run_command`, a `detach: true`
+        // mush starts comes through here — a `shell`, a `run_in_background: true`
         // job, a handover to the registry — so no tool argument and no road
         // can skip the one door. A refusal is this spawn's `Err`, the road a
         // spawn failure already travels: the command's own result sentence

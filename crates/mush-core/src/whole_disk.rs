@@ -13,7 +13,7 @@
 //! The decision is [`refusal`]: a pure function of the command text and the
 //! directory the command would start in, so every shape is testable without
 //! spawning anything. `machine::Shell::spawn` is the one door it closes —
-//! every `run_command`, every `detach: true` job and every handover to the
+//! every `shell`, every `run_in_background: true` job and every handover to the
 //! registry goes through that spawn — so no tool argument and no road can
 //! skip it, and a refusal is the command's own result sentence the way a spawn
 //! failure already is.
@@ -30,7 +30,7 @@
 //!   a heredoc's body (the lines after the next newline, up to its delimiter
 //!   line) is data, not commands, and is skipped as such.
 //! - The **effective cwd** is tracked across the pieces: the command starts in
-//!   `cwd` (the workspace root, where `run_command` documents it runs) and
+//!   `cwd` (the workspace root, where `shell` documents it runs) and
 //!   every `cd <dir>` piece moves it. `..` is resolved lexically —
 //!   `cd /tmp/x/../..` lands on `/`, as the shell's own `cd` does — and so is
 //!   a path operand: no filesystem or symlink lookup, because the decision has
@@ -116,7 +116,7 @@ const REFUSAL: &str = "refusing a walk of the whole filesystem rooted at `/`: it
 ///
 /// `command` is the whole shell line — `sh -c`'s argument, exactly as the
 /// model wrote it — and `cwd` is the directory the command would start in (the
-/// workspace root, where `run_command` runs). Nothing here touches the
+/// workspace root, where `shell` runs). Nothing here touches the
 /// filesystem or starts a process, so a test can pin every shape without a
 /// shell; the caller (`machine::Shell::spawn`) is the one that turns a
 /// sentence into a refusal.

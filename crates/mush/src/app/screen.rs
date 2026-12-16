@@ -1996,13 +1996,13 @@ mod tests {
     /// The row and the foot cannot disagree: the row's activity *is* the one
     /// derivation the foot paints ([`Phase::words`]) plus the age. The drift
     /// this exists to prevent is a phase spelled one way on the row and another
-    /// under the transcript — `working.` over a `run_command cargo test`, or
+    /// under the transcript — `working.` over a `shell cargo test`, or
     /// silence over a row that names a parked `wait`.
     #[test]
     fn the_row_and_the_foot_read_one_derivation() {
         for phase in [
             Phase::Thinking,
-            Phase::Activity("run_command cargo test".to_string()),
+            Phase::Activity("shell cargo test".to_string()),
             Phase::Activity("wait ".to_string()),
             Phase::Activity(String::new()),
             Phase::Compacting(Compacting::Parked),

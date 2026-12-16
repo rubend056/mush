@@ -3594,7 +3594,7 @@ impl Chat {
         let fold = self.message_fold(on, index, message);
         // The calls' own reading: one block per call — the digest that is the
         // header of both views and the rows the ask's own arguments unfold to
-        // under it, the script a `run_command` carries, each result's details
+        // under it, the script a `shell` carries, each result's details
         // and its payload — the compact log hides all but the one header row
         // ([`call_grid`]).
         let blocks = self.call_blocks(on, index, message);
@@ -4293,7 +4293,7 @@ fn marked(out: &mut Vec<Line<'static>>, mark: &str, style: Style, text: &str, wi
     // a line somebody said, and keeps the plain path byte for byte: the human's
     // own message (`you › `), a brief, a parent's steering, mush's notices and
     // footnotes. Three more kinds of text never reach this function at all, and
-    // their boundary is the same one: a tool result and a `run_command`
+    // their boundary is the same one: a tool result and a `shell`
     // transcript are data the human copies verbatim — a diff, a test log, a
     // shell session, where a `#` is a comment and an `*` is a glob — a `Ctrl-T`
     // reasoning row is a working note and not prose, and a tool-call label is
@@ -4763,7 +4763,7 @@ fn elision_between(first: usize, last: usize) -> String {
 /// and the last [`TAIL_ROWS`] — the two constants and the elision row are one
 /// budget, so a bundle of eight lines or fewer is painted whole.
 ///
-/// The caller is the call grid, painting the script a `run_command`'s own
+/// The caller is the call grid, painting the script a `shell`'s own
 /// arguments carry under the call's header — the body of a heredoc, which is
 /// the command's *input* and lived nowhere on the pane
 /// ([`crate::app::call_grid`]). It is the payload's rule on purpose: the human
@@ -5776,7 +5776,7 @@ mod tests {
                         id: format!("call-{at}"),
                         kind: "function".to_string(),
                         function: mush_core::message::FunctionCall {
-                            name: "run_command".to_string(),
+                            name: "shell".to_string(),
                             arguments: "{}".to_string(),
                         },
                     })
@@ -6099,7 +6099,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     r#"{"command":"cargo test -p mush-core --all-targets -- --nocapture"}"#,
                 )]),
                 ..Message::assistant("")
@@ -7998,7 +7998,7 @@ mod tests {
             id: "call_1".into(),
             kind: "function".into(),
             function: mush_core::FunctionCall {
-                name: "run_command".into(),
+                name: "shell".into(),
                 arguments: r#"{"command":"cargo test"}"#.into(),
             },
         };
@@ -8286,7 +8286,7 @@ mod tests {
             id: "call_2".into(),
             kind: "function".into(),
             function: mush_core::FunctionCall {
-                name: "run_command".into(),
+                name: "shell".into(),
                 arguments: r#"{"command":"cat log\u001b[2J\u001b[H"}"#.into(),
             },
         };
@@ -8369,7 +8369,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     r#"{"command":"cat notes.txt"}"#,
                 )]),
                 ..Message::assistant("")
@@ -9086,7 +9086,7 @@ mod tests {
         chat.note_for(AgentId(1), "reading the lexer");
         chat.note_error_for(AgentId(1), "no route to host");
         let busy = Pane {
-            words: Phase::Activity("run_command cargo test".to_string()).words(),
+            words: Phase::Activity("shell cargo test".to_string()).words(),
             ..pane(AgentId(1))
         };
 
@@ -9097,8 +9097,7 @@ mod tests {
             "the failure is never the line the cap gives up: {rows:?}"
         );
         assert!(
-            rows.iter()
-                .any(|row| row.contains("run_command cargo test.")),
+            rows.iter().any(|row| row.contains("shell cargo test.")),
             "and the run in flight is still shown, in its own words, ranked below the failure: \
              {rows:?}"
         );
@@ -9131,8 +9130,8 @@ mod tests {
         for (phase, words) in [
             (Phase::Thinking, "thinking"),
             (
-                Phase::Activity("run_command cargo test".to_string()),
-                "run_command cargo test",
+                Phase::Activity("shell cargo test".to_string()),
+                "shell cargo test",
             ),
             (Phase::Activity("wait ".to_string()), "waiting on results"),
             (
@@ -9176,10 +9175,7 @@ mod tests {
         assert_eq!(dotted("thinking", 1), "thinking..");
         assert_eq!(dotted("thinking", 2), "thinking...");
         assert_eq!(dotted("thinking", 3), "thinking.");
-        assert_eq!(
-            dotted("run_command cargo test", 1),
-            "run_command cargo test.."
-        );
+        assert_eq!(dotted("shell cargo test", 1), "shell cargo test..");
     }
 
     /// A phase at rest paints no foot line: `None` is not an empty dot line,
@@ -10595,7 +10591,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     r#"{"command":"cargo test"}"#,
                 )]),
                 ..Message::assistant("")
@@ -10831,7 +10827,7 @@ mod tests {
                     id: "call_1".into(),
                     kind: "function".into(),
                     function: mush_core::FunctionCall {
-                        name: "run_command".into(),
+                        name: "shell".into(),
                         arguments: r#"{"command":"cargo test"}"#.into(),
                     },
                 }]),
@@ -10924,7 +10920,7 @@ mod tests {
             // A short ask and a short outcome.
             Shape {
                 id: "m1",
-                tool: "run_command",
+                tool: "shell",
                 args: r#"{"command":"echo hi"}"#,
                 result: Some("hi\n[exit 0]"),
             },
@@ -10933,7 +10929,7 @@ mod tests {
             // the payload like any other command's.
             Shape {
                 id: "m1b",
-                tool: "run_command",
+                tool: "shell",
                 args: r#"{"command":"cd .mush/wt/198 && wc -l note.txt && echo in-the-checkout"}"#,
                 result: Some("1 note.txt\nin-the-checkout\n[exit 0]"),
             },
@@ -10941,14 +10937,14 @@ mod tests {
             // compact log hides and the unfolded view paints under the ask.
             Shape {
                 id: "m1c",
-                tool: "run_command",
+                tool: "shell",
                 args: r#"{"command":"python3 - <<'PY'\nimport json\nprint(json.dumps({'rows': 12}))\nPY"}"#,
                 result: Some("{\"rows\": 12}\n[exit 0]"),
             },
             // A long ask — and one whose output-shaping tail the digest drops.
             Shape {
                 id: "m2",
-                tool: "run_command",
+                tool: "shell",
                 args: r#"{"command":"seq 1 60 2>&1 | tail -3 | cat"}"#,
                 result: Some("57\n58\n59\n60\n[exit 0]"),
             },
@@ -11036,7 +11032,7 @@ mod tests {
             },
             Shape {
                 id: "m11",
-                tool: "run_command",
+                tool: "shell",
                 args: r#"{"command":"exit 3"}"#,
                 result: Some("[exit 3]"),
             },
@@ -11347,16 +11343,8 @@ mod tests {
                 "edit_file",
                 r#"{"path":"text.rs","edits":[{},{},{}]}"#,
             ),
-            tool_call(
-                "c5",
-                "run_command",
-                r#"{"command":"cargo test -p mush-core"}"#,
-            ),
-            tool_call(
-                "c6",
-                "run_command",
-                r#"{"command":"cargo clippy --all-targets"}"#,
-            ),
+            tool_call("c5", "shell", r#"{"command":"cargo test -p mush-core"}"#),
+            tool_call("c6", "shell", r#"{"command":"cargo clippy --all-targets"}"#),
             tool_call("c7", "spawn_agent", r#"{"brief":"table layout fixes"}"#),
             tool_call("c8", "wait", "{}"),
             tool_call("c9", "wait", "{}"),
@@ -11535,7 +11523,7 @@ mod tests {
         let turn = |text: &str, id: &str, command: &str| Message {
             tool_calls: Some(vec![tool_call(
                 id,
-                "run_command",
+                "shell",
                 &format!(r#"{{"command":"{command}"}}"#),
             )]),
             ..Message::assistant(text)
@@ -11774,7 +11762,7 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c1",
-                    "run_command",
+                    "shell",
                     r#"{"command":"cargo test"}"#,
                 )]),
                 ..Message::assistant("")
@@ -12260,9 +12248,9 @@ mod tests {
             Message {
                 tool_calls: Some(vec![tool_call(
                     "c2",
-                    "run_command",
+                    "shell",
                     &format!(
-                        r#"{{"command":{},"detach":true}}"#,
+                        r#"{{"command":{},"run_in_background":true}}"#,
                         serde_json::to_string(command).unwrap()
                     ),
                 )]),
@@ -12343,7 +12331,7 @@ mod tests {
             let output = "test result: ok. 1164 passed";
             let arguments = if detached {
                 format!(
-                    r#"{{"command":{},"detach":true}}"#,
+                    r#"{{"command":{},"run_in_background":true}}"#,
                     serde_json::to_string(command).unwrap()
                 )
             } else {
@@ -12356,7 +12344,7 @@ mod tests {
             chat.push_message(
                 AgentId::ROOT,
                 Message {
-                    tool_calls: Some(vec![tool_call("c1", "run_command", &arguments)]),
+                    tool_calls: Some(vec![tool_call("c1", "shell", &arguments)]),
                     ..Message::assistant("")
                 },
             );

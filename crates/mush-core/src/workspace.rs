@@ -58,7 +58,7 @@ const SKIP_DIRS: &[&str] = &[
 /// and the bounded count a `write_file` answer carries
 /// ([`Workspace::line_count`]) — so past it the memory a read costs is the
 /// agent's problem rather than the file's, and the sentence says so; a window
-/// of a 200 MB log is `run_command`'s job (`tail`, `sed -n`).
+/// of a 200 MB log is `shell`'s job (`tail`, `sed -n`).
 pub const READ_FILE_CAP: u64 = 32 * 1024 * 1024;
 
 /// The largest image a read will hand to a model, in *file* bytes — the
@@ -78,7 +78,7 @@ pub const READ_FILE_CAP: u64 = 32 * 1024 * 1024;
 pub const IMAGE_FILE_CAP: u64 = 2 * 1024 * 1024;
 
 /// The longest file a text walk opens. A match inside a 200 MB log is one the
-/// model does not need and a walk that takes minutes; `run_command` is the road
+/// model does not need and a walk that takes minutes; `shell` is the road
 /// to that file.
 pub const WALK_FILE_CAP: u64 = 2 * 1024 * 1024;
 
@@ -91,7 +91,7 @@ pub const WALK_FILE_CAP: u64 = 2 * 1024 * 1024;
 pub(crate) const CRLF_NOTE: &str =
     "[mush: the file's lines end with CRLF — the \\r is not shown in a line; an \
      edit whose old_string or new_string holds a line break or a \\r is refused, a \
-     line's own text still edits exactly, and run_command (`sed -i`, `perl -pi`) or \
+     line's own text still edits exactly, and shell (`sed -i`, `perl -pi`) or \
      write_file is the road for anything across lines]";
 
 /// The mime an image's own first bytes name, or `None` when they are not an
@@ -631,7 +631,7 @@ impl Workspace {
     ///
     /// `None` is not a silent loss: the road counts what it could not name and
     /// the tool layer says how many and which road reaches them
-    /// (`run_command`: `ls -b`, `rg`).
+    /// (`shell`: `ls -b`, `rg`).
     fn name_for_model(&self, path: &Path) -> Option<String> {
         let name = path.strip_prefix(&self.root).unwrap_or(path).to_str()?;
         if name.trim() != name || name.contains(['\n', '\r']) {
@@ -652,7 +652,7 @@ impl Workspace {
     /// not make this read a file outside it. The read itself is bounded by
     /// [`READ_FILE_CAP`] and checked from the stat before a byte is read (see
     /// `Self::whole_read`): past the cap the refusal is `over_read_cap`'s,
-    /// the one sentence [`Self::read_window`] gives too, naming `run_command`
+    /// the one sentence [`Self::read_window`] gives too, naming `shell`
     /// as the road that works.
     ///
     /// The decode is **strict**: bytes that are not valid UTF-8 are refused
@@ -1239,7 +1239,7 @@ impl Workspace {
     /// is said rather than hidden — a file whose lines all end with CRLF gets a
     /// sentence saying so, and [`edit`] refuses an edit whose strings hold a
     /// line break or a `\r` in such a file: a single-line edit lands byte for
-    /// byte, and the road for anything across lines is `run_command`
+    /// byte, and the road for anything across lines is `shell`
     /// (`sed -i`, `perl -pi`) or `write_file` (finding B7). The two used to be
     /// silent and disagreed — a copied multi-line `old_string` could never
     /// match, and a one-line edit that did match inserted LF lines into the
@@ -1250,7 +1250,7 @@ impl Workspace {
     /// The cap is the same whole-read cap as everywhere else ([`READ_FILE_CAP`],
     /// checked from the stat by `Self::whole_read` before a byte is read): this
     /// road cannot get past it, and the refusal is `over_read_cap`'s one
-    /// sentence, naming `run_command` as the road to a part of the file.
+    /// sentence, naming `shell` as the road to a part of the file.
     ///
     /// The decode is **lossy on purpose**: this road shows what a file holds and
     /// never writes it back, so a byte that is not valid UTF-8 is shown as
@@ -1318,7 +1318,7 @@ impl Workspace {
         if part {
             out.push_str(&format!(
                 "\n[mush: line {offset} of {total} is longer than the {cap}-byte cap — shown in \
-                 part; run_command (`sed -n '{offset}p' {rel}`) prints the rest]"
+                 part; shell (`sed -n '{offset}p' {rel}`) prints the rest]"
             ));
         } else if last < total {
             out.push_str(&format!(
@@ -1455,7 +1455,7 @@ impl Workspace {
         if symbol.contains('\n') {
             return Err(
                 "`symbol` must be one line's text — a line never holds a line break, so this \
-                 symbol can never be a word on one; run_command (`rg -U`) is the road for a \
+                 symbol can never be a word on one; shell (`rg -U`) is the road for a \
                  pattern across lines"
                     .to_string(),
             );
@@ -1686,7 +1686,7 @@ impl Workspace {
 /// strict and refuses. The *window* road ([`Workspace::read_window`]) shows
 /// what it read and never writes it back, so it decodes lossily: the
 /// alternative is refusing to show the model a file it can still convert with
-/// `run_command`. [`Workspace::usages`] makes the same lossy choice for the
+/// `shell`. [`Workspace::usages`] makes the same lossy choice for the
 /// same reason, one file at a time, and says so in its own doc.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Decoding {
@@ -1749,7 +1749,7 @@ impl WholeRead {
 /// [`Workspace::read_file`] and [`Workspace::read_window`] are one whole read,
 /// and a window cannot get past the cap either (the file is opened whole
 /// first). One spelling, because it is one fact, and one road that works —
-/// `run_command` reading part of the file.
+/// `shell` reading part of the file.
 ///
 /// `size` is the file's own length when the stat named it, and `None` when a
 /// read bounded by the cap hit the bound before the file's end — the length in
@@ -1757,7 +1757,7 @@ impl WholeRead {
 /// not its own (the same shape [`image_too_big`] uses).
 fn over_read_cap(rel: &str, size: Option<u64>) -> String {
     let cap = READ_FILE_CAP / (1024 * 1024);
-    let road = format!("read part of it with run_command (`sed -n '1,200p' {rel}`)");
+    let road = format!("read part of it with shell (`sed -n '1,200p' {rel}`)");
     match size {
         Some(size) => format!(
             "{rel} is {size} bytes — past the {cap} MB cap on a whole read, and a window cannot \
@@ -1784,7 +1784,7 @@ fn not_utf8(rel: &str, first_bad: usize) -> String {
         "{rel} is not valid UTF-8 — the first byte that does not decode is at offset {first_bad}, \
          so this is a file in another encoding (a Latin-1 config, a Shift-JIS note), and an edit \
          would rewrite every byte it cannot decode as U+FFFD, in lines the model never touched. \
-         Every byte is left as it was: convert it first with run_command (`iconv -f ISO-8859-1 -t \
+         Every byte is left as it was: convert it first with shell (`iconv -f ISO-8859-1 -t \
          UTF-8 {rel} > {rel}.utf8`), or change it with a tool that knows its encoding"
     )
 }
@@ -1801,9 +1801,8 @@ fn not_utf8(rel: &str, first_bad: usize) -> String {
 fn image_too_big(name: &str, mime: &str, size: Option<u64>) -> String {
     let cap = IMAGE_FILE_CAP / (1024 * 1024);
     let format = mime.strip_prefix("image/").unwrap_or(mime);
-    let road = format!(
-        "Downscale it with run_command (`convert {name} -resize 50% small.png`) and read that"
-    );
+    let road =
+        format!("Downscale it with shell (`convert {name} -resize 50% small.png`) and read that");
     match size {
         Some(size) => format!(
             "{name} is a {format} image of {size} bytes — past the {cap} MB cap on an image. {road}"
@@ -4161,7 +4160,7 @@ mod tests {
     /// The whole-read cap is a different ruler from the image cap, and every
     /// whole read is checked against it from the stat: `read_window` and
     /// `read_file` are one read ([`Workspace::whole_read`]), so they refuse with
-    /// the *same* sentence, naming the road that does work (`run_command`) — and
+    /// the *same* sentence, naming the road that does work (`shell`) — and
     /// the count `write_file` asks for is bounded the same way
     /// ([`LineCount::More`]). The 32 MiB + 4 KiB here are sparse — a few blocks
     /// on disk — so the pin costs nothing to hold.
@@ -4184,10 +4183,7 @@ mod tests {
             "the file's own length is named: {window}"
         );
         assert!(window.contains("past the 32 MB cap"), "{window}");
-        assert!(
-            window.contains("run_command"),
-            "the road that works: {window}"
-        );
+        assert!(window.contains("shell"), "the road that works: {window}");
         let whole = ws.read_file("huge.log").unwrap_err();
         assert_eq!(whole, window, "one cap, one sentence, whichever road asked");
         assert_eq!(
@@ -4250,7 +4246,7 @@ mod tests {
             .unwrap();
         let refused = ws.outline("huge.log").unwrap_err();
         assert!(refused.contains("past the 32 MB cap"), "{refused}");
-        assert!(refused.contains("run_command"), "{refused}");
+        assert!(refused.contains("shell"), "{refused}");
 
         // An empty file has nothing to sketch, and says the file's own word.
         fs::write(ws.root().join("empty.rs"), "").unwrap();
@@ -4685,7 +4681,7 @@ mod tests {
         let refused = crate::tools::edit_text(&edited, "alpha\nbeta", "one\ntwo", false, "win.txt")
             .unwrap_err();
         assert!(refused.contains("CRLF"), "{refused}");
-        assert!(refused.contains("run_command"), "{refused}");
+        assert!(refused.contains("shell"), "{refused}");
 
         // And the one-line edit whose `new_string` would insert LF lines into
         // the CRLF file is refused for the same reason, as is an edit that
@@ -5055,7 +5051,7 @@ mod tests {
     /// *count* it — `skipped` for the usage walk, a refusal naming the file for
     /// the read roads — rather than answering the miss a model would read as
     /// "the symbol is not there". The counter is the honest sentence, and
-    /// `run_command` (`rg`, `strings`) is the road around it.
+    /// `shell` (`rg`, `strings`) is the road around it.
     #[test]
     fn a_stray_nul_is_binary_whatever_the_rest_of_the_file_is() {
         let ws = temp_workspace("stray-nul");
@@ -5808,7 +5804,7 @@ mod tests {
 
     /// The edit road's decode is strict: a non-UTF-8 file is refused with the
     /// offset, the encoding problem and the road that can still change it
-    /// (`iconv` through `run_command`) — every byte would otherwise be rewritten
+    /// (`iconv` through `shell`) — every byte would otherwise be rewritten
     /// as U+FFFD in the lines the model never touched (finding B6, measured on
     /// `caf\xe9 = 1\nna\xefve = 2\n`). The window road keeps showing the same
     /// file lossily on purpose: a shown read is not a written one, and a
@@ -5831,7 +5827,7 @@ mod tests {
             "where the decode stopped: {refused}"
         );
         assert!(
-            refused.contains("iconv") && refused.contains("run_command"),
+            refused.contains("iconv") && refused.contains("shell"),
             "the roads that still work: {refused}"
         );
         assert_eq!(
