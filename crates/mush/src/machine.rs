@@ -10,34 +10,69 @@
 //! things and nothing else.
 //!
 //! The real impl is the shell as it always was: `sh -c` in the workspace, its
-//! own process group, output to scratch *files* rather than pipes (a pipe is
-//! only complete once every holder exits, so a command that leaves a background
-//! job behind would pin the agent thread past its timeout), and a `SIGKILL` to
-//! the whole process group — sent in process ([`kill_group`]), so no `kill`
-//! program on `PATH` can stand between mush and a group it must end — when the
-//! command's end is mush's doing ([`Job::kill`]) and when the command ended by
-//! itself with the group still standing ([`Job::end_group`]). Two things are
-//! not as they always were: the child is started at [`CHILD_NICE`], a guest on
-//! the human's machine, and it is handed the inherited environment **minus
-//! mush's secrets**, so a command cannot read the provider credential
-//! ([`Shell`]).
+//! own process group, and a `SIGKILL` to the whole process group — sent in
+//! process ([`kill_group`]), so no `kill` program on `PATH` can stand between
+//! mush and a group it must end — when the command's end is mush's doing
+//! ([`Job::kill`]) and when the command ended by itself with the group still
+//! standing ([`Job::end_group`]). The output is where it is no longer as it
+//! always was: it used to be two named scratch files in the system temp
+//! directory, each handed to the child as stdout or stderr, and it is now two
+//! pipes drained by a reader thread each into a bounded in-memory capture
+//! ([`Capture`]).
+//!
+//! The files had to go because the filesystem they lived on could fail: on a
+//! machine whose `/tmp` is a small memory-backed tmpfs (3.8 GB on the box this
+//! was found on), a build filled it; creating a 0-byte scratch file still
+//! succeeded, every child write then failed with `ENOSPC`, and stderr was
+//! unwritable into the same full disk — so mush reported `exit 1` with empty
+//! output and no hint that capture itself had failed. A pipe has no filesystem
+//! in its path, so that failure class and its silent misreport cannot happen.
+//! What replaced it keeps three invariants:
+//!
+//! - **The reader never stops draining.** A pipe buffer is only about 64 KiB;
+//!   a reader that stopped once its window was full would block a chatty child
+//!   on its next write for the rest of its life. Past the retained head and
+//!   tail windows ([`CAPTURE_WINDOW`]) every byte is still read and counted,
+//!   then dropped, until EOF.
+//! - **Truncation is decided from the exact byte count, not from a window.**
+//!   Every byte read is counted (saturating), and `output`/`tail` mark a cut
+//!   whenever the stream holds more than what is shown — including the case
+//!   where the retained window itself is shorter than the cap the caller asked
+//!   for.
+//! - **An exit waits, bounded, for the last bytes to land.** [`Job::poll`]
+//!   seeing the child exit is not the reader threads reaching EOF, so `poll`
+//!   waits up to [`DRAIN_DEADLINE`] for both readers before reporting the end —
+//!   after ending what the command left in its group (the answer
+//!   [`Job::end_group`] hands back), which closes leftover group members'
+//!   inherited write ends and lets the readers reach EOF. The deadline is what
+//!   keeps a process that escaped the group (`setsid`) from pinning the wait:
+//!   it may hold the write end open forever, and mush will not. Accepted
+//!   consequence: a survivor that escaped its group and outlives mush now gets
+//!   `EPIPE`/`SIGPIPE` on its next write once the read end closes (when mush
+//!   exits), instead of writing into an unlinked file nobody reads — a process
+//!   outside mush's reach was never mush's to keep writing for.
+//!
+//! Two things are not as they always were: the child is started at
+//! [`CHILD_NICE`], a guest on the human's machine, and it is handed the
+//! inherited environment **minus mush's secrets**, so a command cannot read
+//! the provider credential ([`Shell`]).
 //!
 //! The fake scripts end states, output sizes and kills, so the timeout, the
 //! cancellation and the output cap — the three ways a command *stops* — are
 //! asserted in process: no `sh`, no `sleep`, no `yes`.
 
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::thread;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-
-use tempfile::{Builder, NamedTempFile};
 
 use mush_core::secrets::scrub;
 use mush_core::whole_disk;
-use mush_core::workspace::{tail_for_model, truncate_for_model};
+use mush_core::workspace::{
+    tail_for_model, tail_truncated_marker, truncate_for_model, truncated_marker,
+};
 
 /// What to run, and where.
 ///
@@ -79,19 +114,23 @@ pub trait Job: Send {
     fn poll(&mut self) -> Result<Option<End>, String>;
 
     /// Bytes written to stdout and stderr together — the number the output
-    /// limit is measured against. Read from the files, so a background job
-    /// that inherited them is accounted for too.
+    /// limit is measured against. Counted by the capture as the pipes are
+    /// drained, so it is exact even past the retained windows and for a
+    /// background job that inherited the pipes too.
     fn written(&self) -> u64;
 
     /// The first `cap` bytes of each stream, marked when truncated, exactly as
-    /// the model would read them.
+    /// the model would read them. Whether the marker is there is decided from
+    /// the exact byte count: a stream longer than what is shown always says
+    /// so, even when a bounded capture's window was the cut.
     fn output(&self, cap: usize) -> (String, String);
 
     /// The *last* `cap` bytes of each stream, marked when truncated. This is
     /// the window a detached job keeps: a job ends, and what it ended with is
     /// the part worth reading (see `crate::jobs`). A running job is read from
     /// here too, so what `status` shows and what the completion reports
-    /// are the same bytes.
+    /// are the same bytes. Truncation is marked from the exact byte count, as
+    /// [`Job::output`]'s is.
     fn tail(&self, cap: usize) -> (String, String);
 
     /// The process group this job's command leads, where the machine gave it
@@ -158,6 +197,12 @@ pub trait Job: Send {
     /// E3). The group is mush's by construction (`process_group(0)`), so the
     /// watcher takes it here, before it reports the command's own end.
     ///
+    /// An implementation may take the group inside [`Job::poll`] the moment it
+    /// sees the leader end — the real [`Shell`] does, so that a leftover
+    /// member's inherited output pipe closes before its bounded drain wait —
+    /// and answer this call from what it took; the watcher still calls it
+    /// after `poll` reports the end, as the one place the count is read.
+    ///
     /// `Ok(0)` is the ordinary answer and means there was nothing left to end.
     /// The leader must already be reaped: while it runs, the group is led by a
     /// live process and [`Job::kill`] is the road that takes it — which is also
@@ -210,8 +255,18 @@ pub trait Machine: Send + Sync {
 /// nowhere else, and the fact holds for every one of them at once.
 const CHILD_NICE: i32 = 10;
 
-/// The real one: `sh -c`, its own process group, output to scratch files, a
-/// guest at [`CHILD_NICE`] — and **without mush's secrets**.
+/// The real one: `sh -c`, its own process group, stdout and stderr captured
+/// through pipes into bounded memory windows, a guest at [`CHILD_NICE`] — and
+/// **without mush's secrets**.
+///
+/// The output goes through pipes rather than the pair of named scratch files
+/// in the system temp directory this used to hand the child: on a machine whose
+/// `/tmp` is a small memory-backed tmpfs, a build could fill it so that
+/// creating a scratch file still succeeded while every write into it failed
+/// with `ENOSPC` — and stderr failed the same way, so mush reported `exit 1`
+/// with empty output and no sign that capture had broken (the module docs carry
+/// the full story and the invariants the capture keeps). A pipe has no
+/// filesystem in its path.
 ///
 /// The priority is set on this spawn alone (the constant's doc has the
 /// reasons), and this is the one door every command mush runs passes through:
@@ -241,16 +296,14 @@ impl Machine for Shell {
         if let Some(refusal) = whole_disk::refusal(cmd.command, cmd.root) {
             return Err(refusal);
         }
-        let out = Scratch::new("out")?;
-        let err = Scratch::new("err")?;
         let mut shell = Command::new("sh");
         shell
             .arg("-c")
             .arg(cmd.command)
             .current_dir(cmd.root)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(out.writer()?))
-            .stderr(Stdio::from(err.writer()?));
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         // The command is the model's, the credential is mush's: `Shell`'s doc
         // says what is taken out and why.
         scrub(&mut shell);
@@ -264,7 +317,7 @@ impl Machine for Shell {
             use std::os::unix::process::CommandExt;
             shell.process_group(0);
         }
-        let child = shell
+        let mut child = shell
             .spawn()
             .map_err(|e| format!("could not run command: {e}"))?;
         // A command is a guest on the human's machine: [`CHILD_NICE`]. This is
@@ -277,12 +330,36 @@ impl Machine for Shell {
         if let Some(pid) = rustix::process::Pid::from_raw(child.id() as i32) {
             let _ = rustix::process::setpriority_process(Some(pid), CHILD_NICE);
         }
+        // The pipes are drained from the moment the child exists: a command
+        // that prints before the parent gets here blocks only on a full pipe
+        // buffer, and the reader threads take it from there. A failure to
+        // start either reader is a spawn failure like any other, and the child
+        // has no job to own it, so it is killed before the error goes back.
+        let out = Stream::new();
+        let err = Stream::new();
+        let readers = match start_readers(
+            child.id(),
+            child.stdout.take(),
+            child.stderr.take(),
+            &out,
+            &err,
+        ) {
+            Ok(readers) => readers,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
         Ok(Box::new(Running {
             child,
             out,
             err,
+            readers,
             killed: false,
             failure: None,
+            left_behind: None,
+            drain_waited: false,
         }))
     }
 }
@@ -290,8 +367,13 @@ impl Machine for Shell {
 /// A command the real [`Shell`] is running.
 struct Running {
     child: Child,
-    out: Scratch,
-    err: Scratch,
+    /// The two streams' captures, filled by the reader threads below.
+    out: Stream,
+    err: Stream,
+    /// The reader threads, one per pipe. They reach EOF once every writer's
+    /// end is closed; [`Running::await_drain`] waits bounded for that before
+    /// an end is reported.
+    readers: [JoinHandle<()>; 2],
     /// Whether [`Job::kill`] has already run. The first kill reaps the leader,
     /// which frees the group id; a second signal aimed at it would land on
     /// whatever group the kernel handed the number to next (finding E6).
@@ -300,7 +382,29 @@ struct Running {
     /// [`Job::kill_failure`] (finding E6) — and the sentence a leader that
     /// outlived [`REAP_DEADLINE`] owes beside it (finding R4).
     failure: Option<String>,
+    /// What the group ending took, when [`Job::poll`] saw the command end by
+    /// itself and ended it there (before the drain wait): kept so the watcher's
+    /// [`Job::end_group`] call gets the same count, once. A kill's roads do
+    /// not end a group here — the kill already signalled it.
+    left_behind: Option<Result<usize, String>>,
+    /// Whether the bounded drain wait has already run. Once is enough: a
+    /// reader still blocked on an escaped process's held pipe would otherwise
+    /// cost the deadline on every later poll of an ended job.
+    drain_waited: bool,
 }
+
+/// How long [`Running::poll`] waits for the capture's reader threads to reach
+/// EOF once the command's leader has ended.
+///
+/// The wait is normally the first check: once the leader is reaped and its
+/// group signalled, every write end of the pipes is closed or closing, and the
+/// readers drain the last bytes in the same breath. The deadline exists for
+/// the process that escaped the group (`setsid`): it inherited the pipes, mush
+/// cannot signal it, and it can hold a write end open for as long as it lives.
+/// Two seconds is [`REAP_DEADLINE`]'s number for the same kind of wait, and it
+/// is a ceiling, not a delay: a command whose readers have already reached EOF
+/// returns without sleeping, and an ordinary one waits at most a poll or two.
+const DRAIN_DEADLINE: Duration = Duration::from_secs(2);
 
 /// How long a kill waits for the command's leader to be reaped once its group
 /// has been signalled.
@@ -382,25 +486,92 @@ fn ended(status: ExitStatus) -> End {
     }
 }
 
+impl Running {
+    /// Take what is left of the command's process group, at a moment the
+    /// leader is known to be reaped. The caller decides whether it may be
+    /// reported: [`Job::poll`] records the answer for the watcher's
+    /// [`Job::end_group`] call, and [`Job::end_group`] returns it directly
+    /// when it was called without a prior end.
+    fn take_group(&self) -> Result<usize, String> {
+        let group = self.child.id();
+        let members = group_members(group);
+        if members.is_empty() {
+            return Ok(0);
+        }
+        match kill_group(group) {
+            Ok(()) => Ok(members.len()),
+            // The members the read found are gone: between the read and the
+            // signal the group died, and claiming to have stopped them would be
+            // a kill that did not happen.
+            Err(rustix::io::Errno::SRCH) => Ok(0),
+            // The failure is the completion line's, not the log's: the owner is
+            // told the group may still be running (finding E6's silent `let _`
+            // is what this arm exists not to repeat).
+            Err(error) => Err(format!(
+                "could not signal the process group {group}: {error}"
+            )),
+        }
+    }
+
+    /// Wait, at most [`DRAIN_DEADLINE`], for both reader threads to reach EOF
+    /// and carry the last bytes into the capture.
+    ///
+    /// Once is enough per job (`drain_waited`): a reader still blocked on an
+    /// escaped process's held pipe would otherwise cost the deadline on every
+    /// later poll of an ended job. Passing the deadline is not an error to
+    /// report — the command has ended, and the survivor holding its pipe open
+    /// is outside mush's reach by construction; what is in the capture is
+    /// returned as it stands.
+    fn await_drain(&mut self) {
+        if self.drain_waited {
+            return;
+        }
+        self.drain_waited = true;
+        let started = Instant::now();
+        while !self.readers.iter().all(JoinHandle::is_finished) {
+            if started.elapsed() >= DRAIN_DEADLINE {
+                return;
+            }
+            thread::sleep(REAP_POLL);
+        }
+    }
+}
+
 impl Job for Running {
     fn poll(&mut self) -> Result<Option<End>, String> {
         match self.child.try_wait() {
-            Ok(Some(status)) => Ok(Some(ended(status))),
+            Ok(Some(status)) => {
+                // The leader has ended. End what it left in its group first
+                // (unless mush's own kill already signalled the group), because
+                // a leftover member holds the output pipes' write ends open:
+                // the drain wait below would otherwise sit out the whole
+                // deadline on every `cmd &`. The answer is kept for the
+                // watcher's `Job::end_group` call, which still reads it here.
+                if !self.killed && self.left_behind.is_none() {
+                    self.left_behind = Some(self.take_group());
+                }
+                // `try_wait` seeing the child exit does not mean the readers
+                // have the last bytes yet: wait, bounded, for both to reach
+                // EOF so `output`/`tail`/`written` after a completed job are
+                // complete.
+                self.await_drain();
+                Ok(Some(ended(status)))
+            }
             Ok(None) => Ok(None),
             Err(error) => Err(format!("could not wait for command: {error}")),
         }
     }
 
     fn written(&self) -> u64 {
-        self.out.size() + self.err.size()
+        self.out.total().saturating_add(self.err.total())
     }
 
     fn output(&self, cap: usize) -> (String, String) {
-        (self.out.read(cap), self.err.read(cap))
+        (self.out.head(cap), self.err.head(cap))
     }
 
     fn tail(&self, cap: usize) -> (String, String) {
-        (self.out.read_tail(cap), self.err.read_tail(cap))
+        (self.out.tail(cap), self.err.tail(cap))
     }
 
     #[cfg(test)]
@@ -456,6 +627,12 @@ impl Job for Running {
                 Some(first) => format!("{first}; {reason}"),
                 None => reason,
             });
+        } else {
+            // The leader is reaped and the group was signalled, so the pipes'
+            // write ends are closed or closing: wait, bounded, for the readers
+            // to move the last bytes into the capture before a caller reads
+            // output — a stop road does not poll the job again after the kill.
+            self.await_drain();
         }
     }
 
@@ -473,24 +650,12 @@ impl Job for Running {
             Ok(None) => return Err("the command is still running — kill it instead".to_string()),
             Err(error) => return Err(format!("could not wait for command: {error}")),
         }
-        let group = self.child.id();
-        let members = group_members(group);
-        if members.is_empty() {
-            return Ok(0);
+        // `poll` already took the group before its drain wait; hand the answer
+        // over once, then a later ask finds the group empty like any other.
+        if let Some(taken) = self.left_behind.take() {
+            return taken;
         }
-        match kill_group(group) {
-            Ok(()) => Ok(members.len()),
-            // The members the read found are gone: between the read and the
-            // signal the group died, and claiming to have stopped them would be
-            // a kill that did not happen.
-            Err(rustix::io::Errno::SRCH) => Ok(0),
-            // The failure is the completion line's, not the log's: the owner is
-            // told the group may still be running (finding E6's silent `let _`
-            // is what this arm exists not to repeat).
-            Err(error) => Err(format!(
-                "could not signal the process group {group}: {error}"
-            )),
-        }
+        self.take_group()
     }
 }
 
@@ -555,132 +720,195 @@ pub(crate) fn group_members(pgid: u32) -> Vec<u32> {
     members
 }
 
-/// A command's output file, removed when it is dropped.
+/// How much of one stream's output the in-memory capture keeps at each end:
+/// the first `CAPTURE_WINDOW` bytes that [`Job::output`] reads from, and the
+/// last that [`Job::tail`] reads from.
 ///
-/// `NamedTempFile` picks the name and creates it exclusively, so a name another
-/// process guessed can never redirect or read what a command prints — the
-/// property the hand-rolled counter and `0600` tried to buy. It is named
-/// (rather than an O_TMPFILE handle) because the child has to inherit a path it
-/// can write to — and the name carries the pid of the mush it belongs to
-/// (`mush-cmd-<pid>-<random>-<kind>`), which is what lets a later start tell a
-/// dead mush's leftovers from a live one's and reap the first
-/// ([`reap_dead_scratch`]).
-struct Scratch {
-    file: NamedTempFile,
+/// Sized to cover every cap a caller asks for whole: the largest is
+/// `result_cap` in `crate::agent`, which is `Config::cmd_cap()` capped by
+/// `mush_core::CMD_CAP` (16 000 bytes); `jobs::JOB_TAIL` is 2 000, and a
+/// `status` listing reads less still. At 32 KiB both ends clear all of them,
+/// so a stream that fits under the cap never sees a window cut and a longer
+/// one still has both ends intact.
+///
+/// Bounded on purpose: a command may print gigabytes and [`MAX_JOBS`] is 8, so
+/// the most a workspace's running commands hold is 8 jobs × 2 streams × 2
+/// windows × `CAPTURE_WINDOW` — 1 MiB — however much they write. The byte
+/// count stays exact because it is counted as the pipe is drained, not
+/// measured from a window.
+///
+/// [`MAX_JOBS`]: crate::jobs::MAX_JOBS
+const CAPTURE_WINDOW: usize = 32 * 1024;
+
+/// One stream's in-memory capture: the exact byte count, the first
+/// [`CAPTURE_WINDOW`] bytes, and the last [`CAPTURE_WINDOW`] bytes.
+///
+/// The count is exact because both the truncation marker and the output limit
+/// are decided from it: it must say what the command wrote, not what a window
+/// happened to keep. The two windows are bounded because a command can print
+/// more than any reader will show — the head is for [`Job::output`] (what a
+/// foreground result keeps) and the tail is for [`Job::tail`] (what a job's
+/// completion keeps), and the middle is counted and dropped.
+#[derive(Default)]
+struct Capture {
+    total: u64,
+    head: Vec<u8>,
+    tail: Vec<u8>,
 }
 
-/// What every scratch file's name starts with, before the owning mush's pid.
-const SCRATCH_PREFIX: &str = "mush-cmd-";
-
-impl Scratch {
-    fn new(kind: &str) -> Result<Self, String> {
-        Builder::new()
-            .prefix(&format!("{SCRATCH_PREFIX}{}-", std::process::id()))
-            .suffix(&format!("-{kind}"))
-            .tempfile()
-            .map(|file| Self { file })
-            .map_err(|error| format!("cannot create a scratch file: {error}"))
-    }
-
-    /// An independent write handle for the child to inherit.
-    fn writer(&self) -> Result<File, String> {
-        self.file
-            .reopen()
-            .map_err(|error| format!("cannot open the scratch file: {error}"))
-    }
-
-    /// What was written, capped for the model. Reads one byte past the cap so
-    /// a truncated result is marked as such.
-    fn read(&self, cap: usize) -> String {
-        let mut bytes = Vec::new();
-        if let Ok(file) = self.file.reopen() {
-            let _ = file.take(cap as u64 + 1).read_to_end(&mut bytes);
+impl Capture {
+    /// Take one chunk read from the pipe: count every byte and feed the two
+    /// windows. Never refuses a chunk and never stops the reader — the caller
+    /// loops until EOF however full the windows are.
+    fn push(&mut self, chunk: &[u8]) {
+        self.total = self.total.saturating_add(chunk.len() as u64);
+        let room = CAPTURE_WINDOW.saturating_sub(self.head.len());
+        if room > 0 {
+            self.head.extend_from_slice(&chunk[..chunk.len().min(room)]);
         }
-        truncate_for_model(String::from_utf8_lossy(&bytes).into_owned(), cap)
-    }
-
-    /// The end of what was written. Seeking from the end (rather than reading
-    /// the whole file and slicing it) is what keeps this bounded for a command
-    /// that has printed megabytes: the job only ever holds a window.
-    fn read_tail(&self, cap: usize) -> String {
-        let size = self.size();
-        let mut bytes = Vec::new();
-        if let Ok(file) = self.file.reopen() {
-            let skip = size.saturating_sub(cap as u64);
-            let mut reader = &file;
-            if skip > 0 && reader.seek(SeekFrom::Start(skip)).is_err() {
-                return String::new();
-            }
-            let _ = reader.read_to_end(&mut bytes);
+        if chunk.len() >= CAPTURE_WINDOW {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&chunk[chunk.len() - CAPTURE_WINDOW..]);
+            return;
         }
-        tail_for_model(&String::from_utf8_lossy(&bytes), cap)
+        let overflow = (self.tail.len() + chunk.len()).saturating_sub(CAPTURE_WINDOW);
+        if overflow > 0 {
+            self.tail.drain(..overflow);
+        }
+        self.tail.extend_from_slice(chunk);
     }
 
-    fn size(&self) -> u64 {
-        self.file
-            .as_file()
-            .metadata()
-            .map(|meta| meta.len())
-            .unwrap_or(0)
+    /// The first `cap` bytes of the stream, marked when the stream is longer
+    /// than what is shown.
+    ///
+    /// The cut is decided from the exact count, not from `head.len()`: a
+    /// stream that outgrew the window while fitting under `cap` still shows
+    /// the marker, because its window — not the caller's cap — is the cut.
+    fn head_text(&self, cap: usize) -> String {
+        let text = String::from_utf8_lossy(&self.head).into_owned();
+        if self.total <= cap as u64 && self.head.len() as u64 == self.total {
+            return text;
+        }
+        if text.len() > cap {
+            return truncate_for_model(text, cap);
+        }
+        format!("{text}{}", truncated_marker(text.len()))
+    }
+
+    /// The last `cap` bytes of the stream, marked at the front when the
+    /// stream is longer than what is shown.
+    fn tail_text(&self, cap: usize) -> String {
+        let text = String::from_utf8_lossy(&self.tail);
+        if self.total <= cap as u64 && self.tail.len() as u64 == self.total {
+            return text.into_owned();
+        }
+        if text.len() > cap {
+            return tail_for_model(&text, cap);
+        }
+        format!("{}{text}", tail_truncated_marker(text.len()))
     }
 }
 
-/// Reap the scratch files a mush that is gone left behind.
+/// One stream of a running command's capture, shared between the reader thread
+/// that fills it and the [`Job`] methods that read it.
 ///
-/// A `NamedTempFile` is removed by `Drop` and by nothing else, and a mush that
-/// dies without unwinding runs no `Drop` — a killed mush (finding E1), or any
-/// exit that skips destructors — so the pair stays where it was, with the
-/// orphaned command still writing into it and no watcher left to cap it
-/// (finding E5). The name carries the pid of the mush that owned the file, so a
-/// start can ask the kernel which mushes are alive and reap only a dead one's:
-/// never a live mush's pair, on any workspace or on none.
-///
-/// The files live in the temp directory rather than under `.mush/`, which mush
-/// also owns, because they are *process* scratch and not workspace state: they
-/// exist for as long as one command runs, they hold what that command printed,
-/// and a workspace is a place the file tools, the search and the model's own
-/// tree read. Under `.mush/` a command's output would become part of what the
-/// tools can open and replace, and a store road that pruned or rewrote an
-/// unknown entry could unlink a file a *live* command is writing — the readers
-/// reopen by path, so their answer would be an empty window. The temp directory
-/// is also where these files already were; the pid in the name is the only
-/// change a stranger needs to reap them.
-pub fn reap_dead_scratch() {
-    let dir = std::env::temp_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-            continue;
-        };
-        // A name from before the pid was in it (or anything else): not ours to
-        // judge, and a live mush of an older build could still be writing one.
-        let Some(rest) = name.strip_prefix(SCRATCH_PREFIX) else {
-            continue;
-        };
-        let Some((pid, _)) = rest.split_once('-') else {
-            continue;
-        };
-        let Ok(pid) = pid.parse::<i32>() else {
-            continue;
-        };
-        // `from_raw` refuses 0 and negatives: `kill(0)` is the caller's own
-        // process group, and no mush ever wrote a name like that.
-        let Some(pid) = rustix::process::Pid::from_raw(pid) else {
-            continue;
-        };
-        // `test_kill` is the question "could this pid be signalled": `Ok` and
-        // `EPERM` both mean the process exists (the second is one that is not
-        // ours to signal), and only `ESRCH` means nobody is there. A pid that a
-        // dead mush once held and an unrelated process now holds reads as
-        // alive, which leaves a file behind — the safe direction.
-        match rustix::process::test_kill_process(pid) {
-            Ok(()) | Err(rustix::io::Errno::PERM) => continue,
-            Err(_) => {}
-        }
-        let _ = std::fs::remove_file(entry.path());
+/// A handle of its own because [`Job`]'s methods take `&self` while the reader
+/// runs on its own thread: the mutex is an implementation detail behind these
+/// few reads, taken only to push a chunk or copy a window.
+#[derive(Clone, Default)]
+struct Stream {
+    inner: Arc<Mutex<Capture>>,
+}
+
+impl Stream {
+    fn new() -> Self {
+        Self::default()
     }
+
+    fn push(&self, chunk: &[u8]) {
+        let mut capture = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        capture.push(chunk);
+    }
+
+    fn total(&self) -> u64 {
+        self.inner.lock().map(|capture| capture.total).unwrap_or(0)
+    }
+
+    fn head(&self, cap: usize) -> String {
+        self.inner
+            .lock()
+            .map(|capture| capture.head_text(cap))
+            .unwrap_or_default()
+    }
+
+    fn tail(&self, cap: usize) -> String {
+        self.inner
+            .lock()
+            .map(|capture| capture.tail_text(cap))
+            .unwrap_or_default()
+    }
+}
+
+/// Drain one of the command's pipes into `stream` until EOF.
+///
+/// The loop reads until the pipe itself ends and never because a window is
+/// full: the kernel holds only about 64 KiB in a pipe, so a reader that
+/// stopped once it had what it wanted would block the command on its next
+/// write until something else closed the pipe. [`Capture::push`] keeps only
+/// the head and tail windows and counts the rest, so draining megabytes past
+/// them costs a read and an add per chunk and no memory.
+///
+/// A poisoned lock does not stop the drain either: the command must not block
+/// on a full pipe because a reader panicked. Interrupted reads retry (a signal
+/// arrived); any other read error ends the loop, as there is no pipe left to
+/// read.
+fn drain(mut pipe: impl Read, stream: Stream) {
+    let mut buf = [0u8; 8 * 1024];
+    loop {
+        match pipe.read(&mut buf) {
+            Ok(0) => return,
+            Ok(read) => stream.push(&buf[..read]),
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Start the two reader threads that drain `child`'s stdout and stderr into
+/// `out` and `err`.
+///
+/// One thread per stream so neither pipe can wait behind the other: a child
+/// writing a megabyte to stderr while its stdout reader is busy must still
+/// find both buffers emptying. The names carry the child's pid so a thread
+/// list can tell which command a reader belongs to.
+fn start_readers(
+    pid: u32,
+    stdout: Option<impl Read + Send + 'static>,
+    stderr: Option<impl Read + Send + 'static>,
+    out: &Stream,
+    err: &Stream,
+) -> Result<[JoinHandle<()>; 2], String> {
+    let stdout = stdout.ok_or_else(|| "the command's stdout pipe was not captured".to_string())?;
+    let stderr = stderr.ok_or_else(|| "the command's stderr pipe was not captured".to_string())?;
+    let out_reader = thread::Builder::new()
+        .name(format!("mush-cmd-{pid}-out"))
+        .spawn({
+            let out = out.clone();
+            move || drain(stdout, out)
+        })
+        .map_err(|error| format!("could not start the stdout reader: {error}"))?;
+    let err_reader = thread::Builder::new()
+        .name(format!("mush-cmd-{pid}-err"))
+        .spawn({
+            let err = err.clone();
+            move || drain(stderr, err)
+        })
+        .map_err(|error| format!("could not start the stderr reader: {error}"))?;
+    Ok([out_reader, err_reader])
 }
 
 #[cfg(test)]
@@ -961,8 +1189,8 @@ mod tests {
     }
 
     /// The human's gate: a `find /` — however a `cd` or a wrapper spells it —
-    /// is refused at the one door every command goes through, before a scratch
-    /// file exists and before a shell is started. The command is the shape in
+    /// is refused at the one door every command goes through, before any
+    /// output capture exists and before a shell is started. The command is the shape in
     /// question with `-maxdepth 0`, so the test itself never walks anything:
     /// before this guard it ran through here and printed `/` with exit 0.
     #[cfg(unix)]
@@ -1019,6 +1247,14 @@ mod tests {
         let mut job = Shell
             .spawn(&ShellCommand { command, root })
             .expect("the real shell starts");
+        await_end(&mut *job, command)
+    }
+
+    /// Wait for a job that is already running to end, bounded like
+    /// [`run_to_end`]'s wait so a defect fails the test instead of hanging
+    /// the suite.
+    #[cfg(unix)]
+    fn await_end(job: &mut dyn super::Job, command: &str) -> End {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match job.poll().expect("a status is readable") {
@@ -1236,78 +1472,196 @@ mod tests {
         let _ = child.wait();
     }
 
-    /// The name is the contract a later start reaps by: the pid of the mush
-    /// that owns the file, the stream it carries, and the temp directory the
-    /// reaper sweeps (finding E5).
+    /// A command that prints past the retained windows keeps both ends, marks
+    /// both cuts, and reports the exact number of bytes it wrote — the count
+    /// comes from every byte read, not from what a window kept.
+    #[cfg(unix)]
     #[test]
-    fn a_scratch_file_is_named_after_the_mush_that_owns_it() {
-        let scratch = super::Scratch::new("out").unwrap();
-        let path = scratch.file.path();
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            name.starts_with(&format!("mush-cmd-{}-", std::process::id())),
-            "the owning mush is in the name: {name}"
-        );
-        assert!(name.ends_with("-out"), "and so is the stream: {name}");
+    fn a_command_longer_than_the_windows_keeps_both_ends_and_an_exact_count() {
+        use super::{Machine, Shell, ShellCommand, CAPTURE_WINDOW};
+        use mush_core::CMD_CAP;
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = "seq 1 200000";
+        let mut job = Shell
+            .spawn(&ShellCommand {
+                command,
+                root: dir.path(),
+            })
+            .expect("the real shell starts");
+        assert_eq!(await_end(&mut *job, command), End::Exited(0));
+
+        // `seq 1 200000` writes one line per number: its digits plus a newline.
+        let expected: u64 = (1..=200_000u64)
+            .map(|n| n.to_string().len() as u64 + 1)
+            .sum();
         assert_eq!(
-            path.parent(),
-            Some(std::env::temp_dir().as_path()),
-            "the sweep and the file agree on the directory"
+            job.written(),
+            expected,
+            "the count is every byte written, not what the windows kept"
+        );
+
+        let (head, err) = job.output(CMD_CAP);
+        assert_eq!(err, "");
+        assert!(head.starts_with("1\n2\n3\n"), "{head:.40}");
+        assert!(
+            head.contains(&format!("output truncated at {CMD_CAP} bytes")),
+            "a cut head says so: {head}"
+        );
+        assert!(
+            !head.contains("\n200000\n"),
+            "the head stops far short of the end"
+        );
+
+        let (tail, err) = job.tail(2_000);
+        assert_eq!(err, "");
+        assert!(
+            tail.starts_with("[mush: output truncated at 2000 bytes (the end is shown)"),
+            "a cut tail marks its front: {tail}"
+        );
+        assert!(tail.ends_with("200000\n"), "{tail:.80}");
+        assert!(tail.contains("199999\n"), "the tail keeps the last bytes");
+
+        // Even a cap larger than the window cannot turn a cut stream whole:
+        // the retained window is the cut, and the marker still says so.
+        let (wide_head, _) = job.output(CAPTURE_WINDOW * 2);
+        assert!(
+            wide_head.contains(&format!("output truncated at {CAPTURE_WINDOW} bytes")),
+            "a window cut is still marked: {wide_head}"
+        );
+        assert!(!wide_head.contains("200000\n"));
+        let (wide_tail, _) = job.tail(CAPTURE_WINDOW * 2);
+        assert!(
+            wide_tail.starts_with(&format!(
+                "[mush: output truncated at {CAPTURE_WINDOW} bytes (the end is shown)"
+            )),
+            "and at the front of a wide tail: {wide_tail}"
+        );
+        assert!(wide_tail.ends_with("200000\n"));
+    }
+
+    /// The last bytes a command wrote are in the capture by the time `poll`
+    /// reports its end: a command that prints and exits at once is not read
+    /// empty or half while the reader thread still has the write end's last
+    /// bytes in flight.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_that_prints_and_exits_at_once_keeps_its_last_words() {
+        use super::{Machine, Shell, ShellCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = "printf 'first line\\nlast-line-marker\\n'";
+        let mut job = Shell
+            .spawn(&ShellCommand {
+                command,
+                root: dir.path(),
+            })
+            .expect("the real shell starts");
+        assert_eq!(await_end(&mut *job, command), End::Exited(0));
+
+        let expected = "first line\nlast-line-marker\n";
+        let (head, err) = job.output(16_000);
+        assert_eq!(head, expected, "the whole output is there at the end");
+        assert_eq!(err, "");
+        let (tail, err) = job.tail(2_000);
+        assert_eq!(tail, expected);
+        assert_eq!(err, "");
+        assert_eq!(job.written(), expected.len() as u64);
+    }
+
+    /// A child that writes megabytes — far past the ~64 KiB a pipe buffers —
+    /// completes: the reader keeps draining past its retained windows instead
+    /// of leaving the writer blocked on a full pipe. A reader that stopped
+    /// would make `yes` block forever, and [`await_end`]'s ten-second bound
+    /// would fail the test rather than hang the suite.
+    #[cfg(unix)]
+    #[test]
+    fn a_chatty_command_is_drained_past_the_pipe_buffer() {
+        use super::{Machine, Shell, ShellCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = "yes 0123456789 | head -c 4000000";
+        let mut job = Shell
+            .spawn(&ShellCommand {
+                command,
+                root: dir.path(),
+            })
+            .expect("the real shell starts");
+        assert_eq!(await_end(&mut *job, command), End::Exited(0));
+        assert_eq!(
+            job.written(),
+            4_000_000,
+            "every byte was drained and counted"
+        );
+        let (tail, _) = job.tail(2_000);
+        assert!(
+            tail.contains("0123456789"),
+            "the tail is the end of the stream"
         );
     }
 
-    /// A start reaps a dead mush's pair — the road a SIGTERM'ed mush's own
-    /// files leave — and never touches a live mush's, or a name it cannot read
-    /// a pid out of (finding E5).
-    ///
-    /// Every name carries *this* test process's pid in the second field, the
-    /// old-shaped one included: the fixture files are removed at the end of the
-    /// test, so fixed names let a sibling worktree's suite running the same test
-    /// delete them from under this one — the legacy name especially, which no
-    /// reaper removes and which every suite used to write by hand.
+    /// The two streams keep to themselves: stdout is stdout, stderr is stderr,
+    /// and `written` counts both together.
+    #[cfg(unix)]
     #[test]
-    fn a_start_reaps_a_dead_mushs_scratch() {
-        // A pid that is really gone: a child of this test, waited for.
-        let mut child = std::process::Command::new("true").spawn().unwrap();
-        let dead = child.id();
-        child.wait().unwrap();
-        // The live pid is this process's own, alive by definition.
-        let live = std::process::id();
-        // The pid the reaper reads stays the first field after `mush-cmd-`;
-        // this one only separates two suites' fixtures.
-        let mine = std::process::id();
-        let names = [
-            format!("mush-cmd-{dead}-{mine}-aaaaaa-out"),
-            format!("mush-cmd-{dead}-{mine}-bbbbbb-err"),
-            format!("mush-cmd-{live}-{mine}-cccccc-out"),
-            format!("mush-cmd-{live}-{mine}-dddddd-err"),
-            // The old shape, without a pid where the reaper reads one: a live
-            // mush of an older build could still be writing one, so the reaper
-            // does not guess.
-            format!("mush-cmd-out-legacy-{mine}"),
-        ];
-        let paths: Vec<std::path::PathBuf> = names
-            .iter()
-            .map(|name| std::env::temp_dir().join(name))
+    fn stdout_and_stderr_are_captured_separately() {
+        use super::{Machine, Shell, ShellCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = "printf 'to stdout\\n'; printf 'to stderr\\n' >&2";
+        let mut job = Shell
+            .spawn(&ShellCommand {
+                command,
+                root: dir.path(),
+            })
+            .expect("the real shell starts");
+        assert_eq!(await_end(&mut *job, command), End::Exited(0));
+
+        let (out, err) = job.output(16_000);
+        assert_eq!(out, "to stdout\n");
+        assert_eq!(err, "to stderr\n");
+        let (out_tail, err_tail) = job.tail(2_000);
+        assert_eq!(out_tail, "to stdout\n");
+        assert_eq!(err_tail, "to stderr\n");
+        assert_eq!(
+            job.written(),
+            ("to stdout\n".len() + "to stderr\n".len()) as u64
+        );
+    }
+
+    /// A command's output leaves nothing in the temp directory: while the job
+    /// is alive — the window in which the old pair of scratch files still
+    /// existed on disk — no `mush-cmd-<this pid>-*` name is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_writes_no_scratch_files() {
+        use super::{Machine, Shell, ShellCommand};
+
+        let dir = tempfile::tempdir().unwrap();
+        let command = "printf 'captured in memory\\n'";
+        let mut job = Shell
+            .spawn(&ShellCommand {
+                command,
+                root: dir.path(),
+            })
+            .expect("the real shell starts");
+        assert_eq!(await_end(&mut *job, command), End::Exited(0));
+        // Checked while `job` is alive: dropping it is what would have removed
+        // the old files, so a check after the drop could not tell the two
+        // mechanisms apart.
+        let prefix = format!("mush-cmd-{}-", std::process::id());
+        let leftovers: Vec<String> = std::fs::read_dir(std::env::temp_dir())
+            .expect("the temp directory is readable")
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| name.starts_with(&prefix))
             .collect();
-        for path in &paths {
-            std::fs::write(path, b"scratch").unwrap();
-        }
-
-        super::reap_dead_scratch();
-
         assert!(
-            !paths[0].exists() && !paths[1].exists(),
-            "the dead mush's pair is gone"
+            leftovers.is_empty(),
+            "the command left scratch files behind: {leftovers:?}"
         );
-        assert!(
-            paths[2].exists() && paths[3].exists(),
-            "the live pair is untouched"
-        );
-        assert!(paths[4].exists(), "a name without a pid is not guessed at");
-        for path in &paths {
-            let _ = std::fs::remove_file(path);
-        }
+        let (stdout, _) = job.output(16_000);
+        assert_eq!(stdout, "captured in memory\n");
     }
 
     /// The `PATH` is process-wide and the tests run in parallel: the ones that

@@ -64,10 +64,11 @@ use crate::machine::{End, Job};
 
 /// How many jobs may be alive in one workspace at once, beside `MAX_AGENTS`.
 ///
-/// Each job is a thread, a process group and disk, and it can outlive the run
-/// that started it — so this is a budget for the *machine*, not for one agent: a
-/// per-agent cap would let every agent `MAX_AGENTS` allows hold eight builds
-/// each, which is the situation the cap exists to prevent.
+/// Each job is a thread, a process group and a bounded output capture, and it
+/// can outlive the run that started it — so this is a budget for the *machine*,
+/// not for one agent: a per-agent cap would let every agent `MAX_AGENTS`
+/// allows hold eight builds each, which is the situation the cap exists to
+/// prevent.
 pub const MAX_JOBS: usize = 8;
 
 /// How many bytes of each stream a job keeps. The window is a tail (see the
@@ -129,11 +130,12 @@ const STATUS_COMMAND_COLUMNS: usize = 60;
 /// watcher in `agent.rs` — so it is crate-visible and both sleep on it.
 pub(crate) const POLL: Duration = Duration::from_millis(10);
 
-/// Hard ceiling on what one command may write to its scratch files before mush
-/// stops it. The disk is shared by every agent, and a command that gets here is
-/// not communicating, it is running away. One number for both watchers — the
-/// foreground one in `agent.rs` and a job's own thread here — so they cannot
-/// drift.
+/// Hard ceiling on what one command may write before mush stops it. The model
+/// only ever sees the first `result_cap` bytes, so a command that gets here is
+/// not communicating, it is running away — and the capture keeps only bounded
+/// windows, so an endless writer buys nothing. One number for both watchers —
+/// the foreground one in `agent.rs` and a job's own thread here — so they
+/// cannot drift.
 pub const CMD_OUTPUT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// How long a command may run as a tool call before it becomes a job.
@@ -144,10 +146,10 @@ pub const CMD_DETACH_AFTER: Duration = Duration::from_secs(60);
 /// A job is the one thing here that is meant to outlive the run that started
 /// it — a server, a watch — so it is also the one thing with no tool call to
 /// time it out. [`MAX_JOBS`] caps how many may exist; this caps how long one
-/// may hold its slot, its process group and its scratch files. Four hours is
+/// may hold its slot, its process group and its output capture. Four hours is
 /// past any honest build, test or benchmark and still finite, and it is
 /// hardcoded rather than configurable on purpose: a ceiling a config can raise
-/// is not a ceiling on the disk every agent shares.
+/// is not a ceiling on the machine every agent shares.
 pub const JOB_MAX_AGE: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// How much of a command goes into a sentence that names it while refusing a
@@ -247,12 +249,12 @@ pub enum JobOutcome {
     /// mush stopped it: a `Stop` aimed at its owner, `control stop`,
     /// Ctrl-N, or quitting.
     Stopped,
-    /// It passed the output limit, so mush killed it rather than let it fill the
-    /// disk.
+    /// It passed the output limit, so mush killed it rather than let it write
+    /// without end.
     TooMuchOutput,
     /// It passed [`JOB_MAX_AGE`], so mush killed it: four hours of wall clock is
-    /// past any honest build, and its slot and its scratch belong to someone
-    /// else by then.
+    /// past any honest build, and its slot and its output window belong to
+    /// someone else by then.
     RanTooLong,
     /// It ended in a way the platform's status does not name: neither an exit
     /// code nor a signal. Its own state rather than an exit code standing in

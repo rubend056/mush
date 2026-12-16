@@ -2466,6 +2466,20 @@ fn row_line(line: &str, context: Option<usize>) -> String {
     )
 }
 
+/// The marker [`truncate_for_model`] appends when it cuts a head at `cap`
+/// bytes.
+///
+/// Public on its own because a bounded capture can know the stream is longer
+/// than the window it kept without ever holding the bytes past it: the
+/// sentence is still this one, so a reader cannot tell a cut made from what
+/// was held apart from a cut made from what was written.
+pub fn truncated_marker(cap: usize) -> String {
+    format!(
+        "\n\n[mush: output truncated at {cap} bytes — rerun it narrower (rg, head, a smaller \
+         path) to see the rest]"
+    )
+}
+
 /// Cap text handed to a model, cutting on a char boundary and marking the
 /// cut, so a partial result can never be mistaken for the whole output. The
 /// marker says how much was kept and what to do next — the command result is
@@ -2478,10 +2492,7 @@ pub fn truncate_for_model(mut text: String, cap: usize) -> String {
     }
     let cut = text::boundary_at_or_before(&text, cap);
     text.truncate(cut);
-    text.push_str(&format!(
-        "\n\n[mush: output truncated at {cap} bytes — rerun it narrower (rg, head, a smaller \
-         path) to see the rest]"
-    ));
+    text.push_str(&truncated_marker(cap));
     text
 }
 
@@ -2499,10 +2510,16 @@ pub fn tail_for_model(text: &str, cap: usize) -> String {
         return text.to_string();
     }
     let cut = text::boundary_at_or_after(text, text.len() - cap);
+    format!("{}{}", tail_truncated_marker(cap), &text[cut..])
+}
+
+/// The marker [`tail_for_model`] puts in front of the tail it keeps, for the
+/// same reason [`truncated_marker`] exists: a bounded capture whose window is
+/// shorter than the stream still says the output was cut.
+pub fn tail_truncated_marker(cap: usize) -> String {
     format!(
         "[mush: output truncated at {cap} bytes (the end is shown) — rerun it narrower to see \
-         the rest]\n\n{}",
-        &text[cut..]
+         the rest]\n\n"
     )
 }
 

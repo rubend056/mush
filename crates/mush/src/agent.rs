@@ -7165,12 +7165,12 @@ fn detached_line(id: JobId) -> String {
     format!("[still running — detached as {id}; you will be told when it finishes]")
 }
 
-/// Hard ceiling on what one command may write to its scratch files. The model
+/// Hard ceiling on what one command may write before mush stops it. The model
 /// only ever sees the first `result_cap` bytes, so a command that gets here is
-/// not communicating, it is running away — and it must not fill the disk. The
-/// size is checked every few milliseconds (see `wait_bounded`), so a fast writer
-/// can overshoot by a few tens of MB before the kill lands. It lives in
-/// `crate::jobs` beside the other rule a job and a tool call share.
+/// not communicating, it is running away — and the capture keeps only bounded
+/// windows. The size is checked every few milliseconds (see `wait_bounded`),
+/// so a fast writer can overshoot by a few tens of MB before the kill lands. It
+/// lives in `crate::jobs` beside the other rule a job and a tool call share.
 use crate::jobs::CMD_OUTPUT_LIMIT;
 
 /// The bytes one tool result may carry *now*.
