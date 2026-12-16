@@ -10,26 +10,36 @@
 //! `read_tool` in the app), because a capped head of 40 lines tells a model
 //! nothing about the 900 it did not see.
 //!
-//! **Textual, best-effort across many languages, and every answer says so out
-//! loud.** This is not a parser and must never pretend to be one. It reads
+//! **Textual, best-effort across many languages and a few document formats,
+//! and every answer says so out loud.** This is not a parser and must never
+//! pretend to be one. It reads
 //! *lines*: an item a macro generates is invisible (there is no expansion here
 //! to see it in), a `fn` or a `def` spelled inside a string or inside a line of
 //! prose that is not a comment can be a row, and a declaration split across
 //! lines is only ever its first line. The header [`Outline::render`] opens with
-//! carries that sentence on every answer, because a model that trusts an
+//! carries that kind's sentence on every answer, because a model that trusts an
 //! outline further than the rule reaches is a model mush misled — the same
 //! reason `usages` says "textual" and `read_file` names the lines a window
 //! left.
 //!
-//! **One rule, and no path.** [`is_declaration`] takes the line and nothing
-//! else: [`crate::usages`] asks the same predicate of every line it walks for a
-//! symbol, and it has no file name to read a language off either, so a path
-//! cannot be threaded to either caller. The keyword lists below are therefore a
-//! *union* over the fifty-odd languages a source file is likely to be written
-//! in, and the union is why conservatism outranks coverage: a word earns its
-//! place only when a line *opening* with it is that language's way of declaring
-//! something. A file of another language reads the rows anyway — that is what
-//! "textual" costs, and the header says so before the rows do.
+//! **One code rule, and no path — plus a small document table.**
+//! [`is_declaration`] takes the line and nothing else: [`crate::usages`] asks
+//! the same predicate of every line it walks for a symbol, and it has no file
+//! name to read a language off either, so a path cannot be threaded to either
+//! caller. The keyword lists below are therefore a *union* over the fifty-odd
+//! languages a source file is likely to be written in, and the union is why
+//! conservatism outranks coverage: a word earns its place only when a line
+//! *opening* with it is that language's way of declaring something. A file of
+//! another language reads the rows anyway — that is what "textual" costs, and
+//! the header says so before the rows do.
+//!
+//! Document formats are not written in declaration keywords, and the pathless
+//! union above is right to refuse `# Heading`, `[section]`, `build:` and
+//! `body {` — `#` must stay a comment for Python and shell, and `name:` is a
+//! YAML key's shape. [`Outline::within`] and [`Outline::of`] do receive the
+//! path, so they dispatch a small table of document kinds by the file's name or
+//! extension without loosening the code rule (the **Document table** section
+//! below is the whole of it).
 //!
 //! The union has a second cost the header also covers: the rule reads a line's
 //! shape and cannot see *nesting*, so a `val`, `var` or `const` inside a
@@ -100,6 +110,53 @@
 //! handing it a whole file's bytes should not cost that file its first
 //! declaration.
 //!
+//! **The document table.** A handful of document formats are read by a rule of
+//! their own, chosen from the path in [`Outline::within`] / [`Outline::of`]:
+//! [`Kind::of`] names the kind and the header carries that kind's confession
+//! ([`Kind::note`]). The table is deliberately small — one line rule per format
+//! — and a file of any other format (YAML, JSON, HTML, XML, …) reads through
+//! the pathless code rule and is a miss where its shape is not a keyword-led
+//! one (the section below says so).
+//!
+//! - **Markdown** (`.md`, `.markdown`): an ATX heading — one to six `#` after
+//!   the line's indentation, followed by whitespace (or the end of the line)
+//!   and then the heading's text. `#hashtag` is not a heading because no
+//!   whitespace follows the run, and a seventh `#` is not one either. Setext
+//!   headings are left out: an underline is a second line's shape, and `---` is
+//!   a thematic break or a frontmatter fence as often as it is an underline.
+//!   Fenced code blocks are not tracked, so a `# comment` inside a fence is
+//!   still a heading to a line rule — the textual cost a sketch with no parser
+//!   pays, and the header says so;
+//! - **TOML** (`.toml`): a table header — `[section]` or `[[section]]` — with
+//!   optional trailing whitespace and `#` comment. The whole bracket pair is
+//!   the decisive marker, so a long header is never cut between `[` and `]`. A
+//!   line of keys and values, an array continuation and an inline table are not
+//!   rows, and a bracket run holding `,` or another non-key byte (an array
+//!   value like `[1, 2]`) is refused;
+//! - **Makefiles** (`Makefile`, `makefile`, `GNUmakefile`, `.mk`): a target
+//!   line at column 0 — one or more target names then `:` — with the usual
+//!   caveats: a `=` before the colon marks a variable assignment (`CFLAGS = …`),
+//!   `:=` or `::=` after the colon marks one too, and a target name that opens
+//!   with a dot and holds no `/` is a special target (`.PHONY`, `.SUFFIXES`) or
+//!   a suffix rule (`.c.o`) rather than a target being declared. Recipe lines
+//!   are indented and never rows, comments and assignments are refused, and a
+//!   multi-target line and a double-colon rule are both read; a directive line
+//!   that happens to hold a colon is not told apart from a target;
+//! - **CSS** (`.css`): a top-level rule selector — a line at column 0 ending in
+//!   `{`, with something before the brace, at brace depth zero, so a line
+//!   inside a block is not a row even when it ends in `{` (an unindented nested
+//!   rule). The depth walk counts braces literally, so a brace in a string or
+//!   comment counts too. A multi-line selector list is read only on the line
+//!   carrying `{` (the earlier lines do not end in one), minified CSS on a
+//!   single line is not read at all, and nested rules inside a block are left
+//!   out. An at-rule that opens a block (`@media screen {`) has the same shape
+//!   and is read like a selector.
+//!
+//! The two rules whose shape reaches the line's end — TOML's closing bracket
+//! and CSS's brace — read a trailing `…` as the cut mark it is when the rule
+//! is asked whether a row re-matches, so a row cut right after its decisive
+//! marker still finds its declaration ([`row_text`]'s invariant).
+//!
 //! A line whose trimmed form is a comment is never a declaration: `//` (with
 //! `///` and `//!`), `*`, `#`, `--`, `;`, `%` and `!` are refused before any
 //! sigil or keyword is read, which is what keeps a doc comment from making a
@@ -111,10 +168,11 @@
 //! rest of the rule leans on, and what keeps a YAML mapping, a TOML key, a JSON
 //! pair and a line of prose out.
 //!
-//! **What a textual rule cannot see.** The rule reads a line's shape, so a
+//! **What the code rule cannot see.** The code rule reads a line's shape, so a
 //! declaration whose shape it does not share is a miss — and a miss is the
 //! answer this rule is allowed to give where a guess is not, so every one of
-//! these is deliberate rather than unfinished:
+//! these is deliberate rather than unfinished (the document table above is the
+//! one path-aware exception, and its own section says what it leaves out):
 //!
 //! - a **method or function whose type is not a keyword**: `public int count()`
 //!   in Java or C#, `int main(void)` in C, `String name()` in C#. The rule
@@ -127,15 +185,21 @@
 //!   block exactly that way (`foo() { … }`), so this shape is refused for being
 //!   ambiguous, which is a thing no other shape here is;
 //! - a **line keyed by a name**: a Makefile target (`build:`) and an assembly
-//!   label (`main:`) are the shape of a YAML key, and refusing that shape is
-//!   what keeps a configuration file from answering with every line it has;
-//! - **markup and stylesheets**: an HTML or XML element, a CSS rule
-//!   (`body {`) and a Markdown heading (`# …`) declare nothing here — the
-//!   heading is a comment line and the rest open with a character no word does;
+//!   label (`main:`) are the shape of a YAML key, and the code rule's refusal
+//!   of that shape is what keeps a configuration file from answering with
+//!   every line it has. A Makefile target is read by the document table above
+//!   when the path names a Makefile; an assembly label stays a miss;
+//! - **markup and stylesheets**: an HTML or XML element declares nothing here
+//!   (no document rule reads it, and the code rule opens with no word); a CSS
+//!   rule (`body {`) and a Markdown heading (`# …`) are the document table's
+//!   business — the code rule reads the heading as a comment line and the rest
+//!   as a character no word opens with, which is also why `usages` still treats
+//!   neither as a declaration;
 //! - **a binding rather than a member**: a Nix binding (`foo = { … };`), a Rust
-//!   or Swift `let`, a YAML, TOML or JSON key. The `=` rule and `let`'s absence
+//!   or Swift `let`, a YAML, JSON or TOML key. The `=` rule and `let`'s absence
 //!   are what make a data file answer zero rows — which is the right answer for
-//!   a file that declares nothing;
+//!   a file that declares nothing. (A TOML *table header* is read by the
+//!   document table above; a key inside one is not);
 //! - **Erlang, and the Lisp family's function form**: Erlang's own declarations
 //!   open with a `-` (`-module(foo).`, `-type foo() :: …`) or with a bare name
 //!   and `->`, and `(define (square x) …)` in Scheme puts the name where this
@@ -166,13 +230,16 @@
 //!
 //! **The invariant: a row may never lie about a line.** Whatever the rule
 //! matched on the file's line, the row's own text still matches it — a cut row
-//! is cut *after* the word that made it a declaration, never through it
-//! ([`row_text`]), so re-running the rule over the row always finds the
-//! declaration the row claims. The sweeps at the bottom of this file re-match
-//! every row of every `.rs` file in this checkout against the rule it came
-//! from, then every `def` and `class` of this checkout's own `scripts/*.py`,
-//! then every sample of the language table under a forced cut; that property is
-//! the one thing about a textual sketch that can be a hard guarantee.
+//! is cut *after* the word or marker that made it a declaration, never through
+//! it ([`cut_row`] / [`row_text`]), so re-running the kind's rule over the row
+//! always finds the declaration the row claims. The sweeps at the bottom of
+//! this file re-match every row of every `.rs` file in this checkout against
+//! the rule it came from, then every `def` and `class` of this checkout's own
+//! `scripts/*.py`,
+//! then every document sample and every `.md` / `.toml` file of this checkout
+//! against its kind's rule, then every sample of the language table under a
+//! forced cut; that property is the one thing about a textual sketch that can
+//! be a hard guarantee.
 
 use crate::text;
 use crate::workspace::{truncate_for_model, CRLF_NOTE};
@@ -187,9 +254,30 @@ use crate::workspace::{truncate_for_model, CRLF_NOTE};
 /// is a pane's unit.
 pub const ROW_WIDTH: usize = 100;
 
-/// The sentence every header carries: the tool's own confession, in the same
-/// breath as the counts, so no reader can miss what kind of answer this is.
+/// The sentence every code answer carries: the tool's own confession, in the
+/// same breath as the counts, so no reader can miss what kind of answer this
+/// is. The document kinds carry their own confessions beside it ([`Kind::note`]),
+/// each naming the shape it reads; the shared closing words are what
+/// [`is_outline_answer`] looks for, so every kind is still recognised as an
+/// outline answer by the app's digest.
 const RULE_NOTE: &str = "textual, many languages, best-effort — not a compiler's answer";
+
+/// The closing words every document kind's confession carries — the shared
+/// tail [`is_outline_answer`] matches, so a document answer is still told from
+/// a text read whatever format's rule wrote it.
+const DOCUMENT_NOTE_TAIL: &str = "best-effort — not a parser's answer";
+
+/// Markdown's confession: the shape is ATX heading lines, not a parse.
+const MARKDOWN_NOTE: &str = "textual, Markdown headings, best-effort — not a parser's answer";
+
+/// TOML's confession: the shape is table headers, not a parse.
+const TOML_NOTE: &str = "textual, TOML table headers, best-effort — not a parser's answer";
+
+/// Makefiles' confession: the shape is target lines, not a parse.
+const MAKE_NOTE: &str = "textual, Makefile targets, best-effort — not a parser's answer";
+
+/// CSS's confession: the shape is top-level selector lines, not a parse.
+const CSS_NOTE: &str = "textual, CSS top-level selectors, best-effort — not a parser's answer";
 
 /// The bytes [`Outline::render`] keeps free for the closing note that says how
 /// many rows the answer did not show: two counts, spelled with at most twenty
@@ -202,13 +290,14 @@ const CUT_RESERVE: usize = 160;
 /// number, the two spaces, the row's text and the newline (`Outline::render`'s
 /// own format is `"  {line}  {text}\n"`).
 ///
-/// The text under it is at least four bytes: the shortest word that opens a
-/// declaration is two (`fn`), the name the rule insists on is one more, and a
-/// word character beside the keyword would make the keyword part of a longer
-/// word and no declaration at all ([`declaration_prefix`]). So ten is a floor
-/// rather than an estimate of a row's length, and a floor is what
-/// [`room_for_cap`] needs: a cap can never pay for more rows than it allows.
-const MIN_ROW_BYTES: usize = 10;
+/// The text under it is at least one byte: a bare `#` Markdown heading is the
+/// shortest row the document table emits, and the code rule's shortest
+/// declaration is longer (a keyword, a gap and a name: `fn a` is four). With a
+/// one-digit line number, two gutter spaces on either side and the newline,
+/// seven is a floor rather than an estimate of a row's length, and a floor is
+/// what [`room_for_cap`] needs: a cap can never pay for more rows than it
+/// allows.
+const MIN_ROW_BYTES: usize = 7;
 
 /// The rows a result capped at `cap` bytes can show, at most — the room to hand
 /// [`Outline::within`] when the cap is known, and the one place the answer's two
@@ -240,10 +329,11 @@ pub const DEFAULT_ROOM: usize = room_for_cap(crate::CMD_CAP);
 /// One declaration: the file's 1-based line number and the row's own text.
 ///
 /// The text is the line itself — leading whitespace and all — cut to
-/// [`ROW_WIDTH`] with `…` where it was cut, and never cut through the word that
-/// made it a declaration (see [`row_text`]). The number is the line's own, so
-/// the pair is the anchor: `read_file {offset: line}` reads from it, and the
-/// text (when it was not cut) matches the line `edit_file` would replace.
+/// [`ROW_WIDTH`] with `…` where it was cut, and never cut through the word (or
+/// document marker) that made it a declaration (see [`cut_row`] / [`row_text`]).
+/// The number is the line's own, so the pair is the anchor: `read_file {offset:
+/// line}` reads from it, and the text (when it was not cut) matches the line
+/// `edit_file` would replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
     pub line: usize,
@@ -257,6 +347,11 @@ pub struct Definition {
 #[derive(Clone, Debug)]
 pub struct Outline {
     path: String,
+    /// Which rule read the file: the pathless code union or a document kind
+    /// selected from the path ([`Kind::of`]). Kept because the header and the
+    /// empty answer carry that kind's own confession, and a reader of the
+    /// struct should not have to re-derive a kind from a possibly-trimmed path.
+    kind: Kind,
     lines: usize,
     crlf: bool,
     /// At most `room + 1` rows ([`Outline::within`]): the one past the room is
@@ -289,9 +384,12 @@ impl Outline {
     /// last of those the proof that there was more ([`Self::definitions`]) —
     /// while the answer names the rest rather than pretending to hold it.
     pub fn within(path: &str, text: &str, room: usize) -> Self {
-        let found = scan(text, room);
+        let path = path.trim();
+        let kind = Kind::of(path);
+        let found = scan(kind, text, room);
         Self {
-            path: path.trim().to_string(),
+            path: path.to_string(),
+            kind,
             lines: found.lines,
             crlf: text::is_crlf(text),
             definitions: found.rows,
@@ -340,10 +438,11 @@ impl Outline {
     /// makes the header no less exact.
     pub fn header(&self) -> String {
         format!(
-            "{} — {}; {} ({RULE_NOTE})",
+            "{} — {}; {} ({})",
             self.path,
             count(self.lines, "line"),
             count(self.total, "definition"),
+            self.kind.note(),
         )
     }
 
@@ -447,10 +546,12 @@ impl Outline {
 
     /// The answer for a file the rule found nothing in.
     ///
-    /// "No definitions" is a normal fact, not a failure — a markdown file, a
-    /// config, a Rust file of pure plumbing all answer it — so it is an `Ok`
-    /// sentence that names the road that still shows the text, never a refusal
-    /// a model reads as "the file is unreadable". An empty file gets the same
+    /// "No definitions" is a normal fact, not a failure — a prose-only note, a
+    /// config of values and no tables, a Rust file of pure plumbing all answer
+    /// it — so it is an `Ok` sentence that names the road that still shows the
+    /// text, never a refusal a model reads as "the file is unreadable". The
+    /// confession is the kind's own ([`Kind::note`]), because a Markdown file
+    /// with no headings is still a Markdown answer. An empty file gets the same
     /// sentence a window read gives it (`{path} is empty`) with the fact that
     /// there was nothing to sketch, rather than a header claiming `0 lines; 0
     /// definitions`.
@@ -462,9 +563,10 @@ impl Outline {
             )
         } else {
             format!(
-                "{} — {}; no definitions ({RULE_NOTE}); read_file shows the text",
+                "{} — {}; no definitions ({}); read_file shows the text",
                 self.path,
-                count(self.lines, "line")
+                count(self.lines, "line"),
+                self.kind.note(),
             )
         }
     }
@@ -475,16 +577,17 @@ impl Outline {
 /// line, so neither can happen — the sweep test asserts both anyway, because
 /// a later rule that looks back or forward could break them silently).
 ///
-/// The whole list, with no room to bound it: [`Outline::within`] is the reader
-/// an answer uses, and this is that walk with room for all of it, for the
-/// callers that want the rule's own answer rather than an answer's window (the
-/// sweeps at the bottom of this file). A generated file holds a row on every
-/// line it has, so a caller that builds this list has already decided to spend
-/// the file's size in memory — which is exactly what the tool road must not do,
-/// and does not: the shape is here for the rule's own reader, and the answer's
-/// door is bounded.
+/// The whole list, with no room to bound it, by the pathless code rule —
+/// whose own reader this is, for the sweeps and callers that want the code
+/// rule's answer rather than an answer's window. It takes no path, so it cannot
+/// dispatch a document kind: the path-aware reader is [`Outline::of`], which
+/// owns the document table ([`Kind::of`]). A generated file holds a row on
+/// every line it has, so a caller that builds this list has already decided to
+/// spend the file's size in memory — which is exactly what the tool road must
+/// not do, and does not: the shape is here for the rule's own reader, and the
+/// answer's door is bounded.
 pub fn definitions(text: &str) -> Vec<Definition> {
-    scan(text, usize::MAX).rows
+    scan(Kind::Code, text, usize::MAX).rows
 }
 
 /// What one walk of a file's text found: the rows the answer keeps, how many
@@ -521,7 +624,7 @@ struct Scan {
 /// it is asked only for the rows the answer keeps, so the allocations the walk
 /// makes are the room's rather than the file's while `is_declaration` — the
 /// non-allocating half of the same rule — answers for every line.
-fn scan(text: &str, room: usize) -> Scan {
+fn scan(kind: Kind, text: &str, room: usize) -> Scan {
     // One past the room: `room + 1` rows are the proof that the file held more
     // than the room, and nothing past them can enter the answer.
     let keep = room.saturating_add(1);
@@ -530,34 +633,45 @@ fn scan(text: &str, room: usize) -> Scan {
         total: 0,
         lines: 0,
     };
+    // CSS is the one kind whose line rule needs the block it is in: a selector
+    // is only a row at brace depth zero. Every other kind's rule reads a line
+    // alone, which is the shape the invariant wants.
+    let mut depth = 0usize;
     for (index, line) in text.lines().enumerate() {
         found.lines = index + 1;
-        if !is_declaration(line) {
+        let decisive = if kind == Kind::Css {
+            let top = depth == 0;
+            let prefix = kind.prefix(line);
+            depth = css_depth_after(depth, line);
+            prefix.filter(|_| top)
+        } else {
+            kind.prefix(line)
+        };
+        let Some(decisive) = decisive else {
             continue;
-        }
+        };
         found.total += 1;
         if found.rows.len() < keep {
-            if let Some(text) = row_text(line) {
-                found.rows.push(Definition {
-                    line: index + 1,
-                    text,
-                });
-            }
+            found.rows.push(Definition {
+                line: index + 1,
+                text: cut_row(line, decisive),
+            });
         }
     }
     found
 }
 
 /// Whether a tool result is one of this module's answers: a first line carrying
-/// the header's own confession. The app's digest reads it to tell a `read_file`
-/// that came back as an outline — the unbounded read's fallback — from one that
-/// came back as text, and then reads it exactly as the `outline` tool's own
-/// results are read, so the two readings cannot drift apart.
+/// a kind's own confession — the code rule's [`RULE_NOTE`] or the document
+/// kinds' shared [`DOCUMENT_NOTE_TAIL`]. The app's digest reads it to tell a
+/// `read_file` that came back as an outline — the unbounded read's fallback —
+/// from one that came back as text, and then reads it exactly as the `outline`
+/// tool's own results are read, so the two readings cannot drift apart.
 pub fn is_outline_answer(result: &str) -> bool {
     result
         .lines()
         .next()
-        .is_some_and(|line| line.contains(RULE_NOTE))
+        .is_some_and(|line| line.contains(RULE_NOTE) || line.contains(DOCUMENT_NOTE_TAIL))
 }
 
 /// Whether a line is a declaration by this module's textual rule — the whole
@@ -566,24 +680,316 @@ pub fn is_declaration(line: &str) -> bool {
     declaration_prefix(line).is_some()
 }
 
-/// The row's own text for a line, or `None` when the line is not a declaration.
+/// The row's own text for a line by the pathless code rule, or `None` when the
+/// line is not a declaration. The document kinds share [`cut_row`]'s cut and
+/// their own line rules, so the same invariant holds for every kind; this door
+/// is the code rule's because [`is_declaration`] is pathless.
 ///
 /// The line comes back whole unless it is longer than [`ROW_WIDTH`], and a cut
 /// line ends in `…`. The cut may overrun the width on one shape of line: when
-/// the word that makes the line a declaration sits behind more than
-/// [`ROW_WIDTH`] bytes of qualifiers (`pub(in a::very::long::module::path)`),
-/// the cut is taken after that word rather than through it. A row cut through
-/// its own keyword would re-match the rule as *not* a declaration — the row
-/// would lie about the line it names — and the invariant that it cannot is
-/// worth a rare over-long row.
+/// the word or marker that makes the line a declaration sits behind more than
+/// [`ROW_WIDTH`] bytes (a code qualifier, a TOML header's closing bracket, a
+/// CSS selector's brace, a Make target's colon), the cut is taken after that
+/// marker rather than through it. A row cut through its own marker would
+/// re-match the rule as *not* a declaration — the row would lie about the line
+/// it names — and the invariant that it cannot is worth a rare over-long row.
 pub fn row_text(line: &str) -> Option<String> {
     let decisive = declaration_prefix(line)?;
+    Some(cut_row(line, decisive))
+}
+
+/// `line` cut to [`ROW_WIDTH`] with `…`, never before `decisive` — one byte
+/// past the marker that made the line a declaration. Shared by the code rule
+/// and the document table, because the invariant it keeps is the module's, not
+/// one rule's: re-running the kind's rule on the row's own text always still
+/// finds the declaration.
+fn cut_row(line: &str, decisive: usize) -> String {
     let width = ROW_WIDTH.max(decisive);
     if line.len() <= width {
-        return Some(line.to_string());
+        return line.to_string();
     }
     let at = text::boundary_at_or_before(line, width);
-    Some(format!("{}…", &line[..at]))
+    format!("{}…", &line[..at])
+}
+
+/// Which rule reads a file: the pathless code union, or one of the four
+/// document kinds the path names.
+///
+/// This is the outline's one path-aware choice. [`is_declaration`] stays
+/// pathless because [`crate::usages`] shares it without a file name, and its
+/// union of keywords is the right rule for code; document formats are selected
+/// here, from the name the model asked about ([`Kind::of`]), and no file of an
+/// unknown format gets a document rule it did not ask for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Code,
+    Markdown,
+    Toml,
+    Make,
+    Css,
+}
+
+/// The document formats, by extension: the small extension-dispatched table.
+/// Extension matching is ASCII case-insensitive, because a `.MD` a Mac wrote is
+/// still Markdown, and the whole table is four kinds — anything not named here
+/// reads through the code rule.
+const DOCUMENT_EXTENSIONS: &[(&str, Kind)] = &[
+    ("md", Kind::Markdown),
+    ("markdown", Kind::Markdown),
+    ("toml", Kind::Toml),
+    ("mk", Kind::Make),
+    ("css", Kind::Css),
+];
+
+/// Makefile names that carry no extension: the three spellings a file can be
+/// called and still be a Makefile to `make` itself. `.mk` is the extension
+/// beside them in [`DOCUMENT_EXTENSIONS`].
+const MAKEFILE_NAMES: &[&str] = &["Makefile", "makefile", "GNUmakefile"];
+
+impl Kind {
+    /// The kind a path names: a Makefile by name, else a document kind by
+    /// extension, else the pathless code rule. Only the file's own name is
+    /// read — a directory called `docs.toml` says nothing about a file under
+    /// it — and both `/` and `\` are path separators so a model writing either
+    /// still reaches its file's name.
+    fn of(path: &str) -> Self {
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        if MAKEFILE_NAMES.contains(&name) {
+            return Kind::Make;
+        }
+        let Some((_, extension)) = name.rsplit_once('.') else {
+            return Kind::Code;
+        };
+        DOCUMENT_EXTENSIONS
+            .iter()
+            .find(|(suffix, _)| extension.eq_ignore_ascii_case(suffix))
+            .map_or(Kind::Code, |(_, kind)| *kind)
+    }
+
+    /// The confession this kind's header and empty answer carry. The code rule
+    /// keeps [`RULE_NOTE`] exactly; each document kind names the shape it reads
+    /// and closes with [`DOCUMENT_NOTE_TAIL`], which is what lets
+    /// [`is_outline_answer`] recognise every kind without pretending a
+    /// Markdown outline is a compiler's.
+    fn note(self) -> &'static str {
+        match self {
+            Kind::Code => RULE_NOTE,
+            Kind::Markdown => MARKDOWN_NOTE,
+            Kind::Toml => TOML_NOTE,
+            Kind::Make => MAKE_NOTE,
+            Kind::Css => CSS_NOTE,
+        }
+    }
+
+    /// The line rule for this kind: `Some(decisive)` when the line declares
+    /// something, `decisive` one byte past the marker that made it one, so
+    /// [`cut_row`] never cuts through it. The code kind is [`declaration_prefix`]
+    /// unchanged; the document kinds are the four rules beside it.
+    fn prefix(self, line: &str) -> Option<usize> {
+        match self {
+            Kind::Code => declaration_prefix(line),
+            Kind::Markdown => heading_prefix(line),
+            Kind::Toml => toml_table_prefix(line),
+            Kind::Make => make_target_prefix(line),
+            Kind::Css => css_selector_prefix(line),
+        }
+    }
+}
+
+/// The line past a byte-order mark, and where that slice starts in `line`. The
+/// code rule steps over a signature at a line's opening ([`declaration_prefix`])
+/// because [`Outline::of`] is public and may be handed a whole file's bytes;
+/// the document rules step over one for the same reason.
+fn strip_bom(line: &str) -> (usize, &str) {
+    match line.strip_prefix('\u{FEFF}') {
+        Some(rest) => (line.len() - rest.len(), rest),
+        None => (0, line),
+    }
+}
+
+/// The line past a byte-order mark and its leading whitespace, and where that
+/// slice starts in `line` — the opening both the Markdown and TOML rules read,
+/// because both formats allow a header to be indented.
+fn trim_opening(line: &str) -> (usize, &str) {
+    let trimmed = line.trim_start();
+    let trimmed = trimmed
+        .strip_prefix('\u{FEFF}')
+        .map_or(trimmed, str::trim_start);
+    (line.len() - trimmed.len(), trimmed)
+}
+
+/// Markdown's rule: an ATX heading — one to six `#` then whitespace and the
+/// heading's text (or the end of the line for an empty heading).
+///
+/// The `#` run is counted whole, so `####### seven` is refused rather than read
+/// as six hashes and a text that opens with `#`; and the whitespace is required
+/// after the run unless the line ends there, which is what keeps `#hashtag` and
+/// `#define ROWS 4` prose rather than headings. The witness lands one byte past
+/// the first text byte (or past the one whitespace byte of an empty heading),
+/// so a cut row keeps the shape that made it a heading. Setext headings are
+/// not read: an underline is the next line's shape, and `---` is a thematic
+/// break as often as it is one.
+fn heading_prefix(line: &str) -> Option<usize> {
+    let (base, trimmed) = trim_opening(line);
+    let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let after = &trimmed[hashes..];
+    let space = after.len() - after.trim_start_matches([' ', '\t']).len();
+    if space == 0 && !after.is_empty() {
+        return None;
+    }
+    let text = &after[space..];
+    let witness = match text.chars().next() {
+        Some(first) => base + hashes + space + first.len_utf8(),
+        None if space > 0 => base + hashes + 1,
+        None => base + hashes,
+    };
+    Some(witness)
+}
+
+/// TOML's rule: a table header — `[section]` or `[[section]]` — with optional
+/// trailing whitespace and a `#` comment.
+///
+/// The inner key is checked against the bytes a TOML key is made of (bare key
+/// characters, dots, whitespace and quotes), which is what refuses an array
+/// value like `[1, 2]` or a comparison line. The closing bracket pair is the
+/// decisive marker: the witness is one byte past it, so a cut row never loses
+/// the bracket that closed the header, and the trailing bytes are read through
+/// [`without_cut_mark`] so a row cut right after the bracket still re-matches.
+/// A key/value line, an inline table and a
+/// dotted key assignment are not headers and are not rows.
+fn toml_table_prefix(line: &str) -> Option<usize> {
+    let (base, trimmed) = trim_opening(line);
+    let (inner, open) = if let Some(rest) = trimmed.strip_prefix("[[") {
+        (rest, 2usize)
+    } else {
+        (trimmed.strip_prefix('[')?, 1usize)
+    };
+    let end = if open == 2 {
+        inner.find("]]")?
+    } else {
+        inner.find(']')?
+    };
+    let name = inner[..end].trim();
+    if name.is_empty() {
+        return None;
+    }
+    let key_bytes =
+        |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | ' ' | '\t' | '"' | '\'');
+    if name.chars().any(|ch| !key_bytes(ch)) {
+        return None;
+    }
+    let trailing = without_cut_mark(&inner[end + open..]);
+    let trailing = trailing.trim_start();
+    if !trailing.is_empty() && !trailing.starts_with('#') {
+        return None;
+    }
+    Some(base + open + end + open)
+}
+
+/// Makefiles' rule: a target line at column 0 — one or more target names then
+/// `:`, or a double-colon rule — with the usual caveats.
+///
+/// A line that opens with whitespace is a recipe or a continuation and never a
+/// target. A `=` before the first `:` is a variable assignment (`CFLAGS = …`),
+/// and `:=` / `::=` after it is one too (`CFLAGS := …`); a target-specific
+/// variable assignment (`build: CFLAGS = -g`) still opens with the target and
+/// is a target line. A target name opening with a dot and holding no `/` is a
+/// special target (`.PHONY`, `.SUFFIXES`) or a suffix rule (`.c.o`) rather than
+/// a target being declared, so those are refused; `./out/app:` is a path and is
+/// not. The witness is one byte past the colon (or past the second colon of a
+/// `::` rule), so a cut row keeps the separator. A directive line that happens
+/// to carry a colon is not told apart from a target: that is the textual cost
+/// of a one-line rule.
+fn make_target_prefix(line: &str) -> Option<usize> {
+    let (base, body) = strip_bom(line);
+    if body.is_empty() || body.starts_with(|ch: char| ch.is_whitespace()) {
+        return None;
+    }
+    if body.starts_with('#') {
+        return None;
+    }
+    let colon = body.find(':')?;
+    if body.find('=').is_some_and(|equals| equals < colon) {
+        return None;
+    }
+    let after_colon = &body[colon..];
+    if after_colon.starts_with(":=") || after_colon.starts_with("::=") {
+        return None;
+    }
+    let separator = if after_colon.starts_with("::") { 2 } else { 1 };
+    let targets = body[..colon].trim_end();
+    if targets.is_empty() {
+        return None;
+    }
+    if targets.split_whitespace().any(|name| !is_make_target(name)) {
+        return None;
+    }
+    Some(base + colon + separator)
+}
+
+/// Whether a token before a Makefile colon is a target name rather than make's
+/// own vocabulary or punctuation: not a dot-target or suffix rule (a name
+/// opening with `.` and holding no `/`), and holding none of the bytes that end
+/// a target or a comment (`=`, `:`, `#`, `;`).
+fn is_make_target(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with('.') && !name.contains('/') {
+        return false;
+    }
+    !name.contains(['=', ':', '#', ';'])
+}
+
+/// CSS's rule: a top-level selector block — a line at column 0 ending in `{`,
+/// with something before the brace. The block depth is not this function's to
+/// check: [`scan`] keeps the depth walk and only asks the shape at depth zero,
+/// which is what makes a row's own text re-match by its shape alone.
+///
+/// The witness is one byte past the `{`, so a cut row keeps the brace; and
+/// because a row cut after the brace wears `…`, the rule reads the trailing cut
+/// mark as the end of what it knows ([`without_cut_mark`]). A comment opening
+/// at column 0 is refused before the brace is looked for, so `/* {` is prose
+/// and not a rule.
+fn css_selector_prefix(line: &str) -> Option<usize> {
+    let (base, body) = strip_bom(line);
+    if body.is_empty() || body.starts_with(|ch: char| ch.is_whitespace()) {
+        return None;
+    }
+    if body.starts_with("/*") {
+        return None;
+    }
+    let end = without_cut_mark(body);
+    let selector = end.strip_suffix('{')?;
+    if selector.trim().is_empty() {
+        return None;
+    }
+    Some(base + end.len())
+}
+
+/// `line` trimmed at the end, with the `…` a cut row ends in stepped over — so
+/// a suffix-shaped rule (TOML's closing bracket, CSS's brace) still sees what
+/// the cut was taken after. Only the end matters: a natural `…` inside the line
+/// is the line's own text.
+fn without_cut_mark(line: &str) -> &str {
+    let trimmed = line.trim_end();
+    match trimmed.strip_suffix('…') {
+        Some(rest) => rest.trim_end(),
+        None => trimmed,
+    }
+}
+
+/// The brace depth after `line`, for CSS's top-level rule: literal `{` opens a
+/// block and `}` closes one, saturating at zero. A brace inside a string or a
+/// comment counts too — a textual walk has no tokenizer to tell them apart, and
+/// the header says so.
+fn css_depth_after(depth: usize, line: &str) -> usize {
+    let opened = line.bytes().filter(|byte| *byte == b'{').count();
+    let closed = line.bytes().filter(|byte| *byte == b'}').count();
+    depth.saturating_add(opened).saturating_sub(closed)
 }
 
 /// The words that are a declaration on their own, in the language that spells
@@ -1710,8 +2116,9 @@ tools:
                 "tools:",
                 "  - outline",
             ],
-            note: "A YAML key and a Makefile target are the same shape, and \
-                   refusing that shape is what keeps every line of this file out.",
+            note: "A YAML key has the name-and-colon shape the pathless code rule \
+                   refuses, which is what keeps every line of this file out; a file \
+                   named `Makefile` is read by the document table instead.",
         },
         Sample {
             language: "TOML",
@@ -1730,8 +2137,10 @@ serde = { version = \"1\", features = [\"derive\"] }
                 "type = \"lib\"",
                 "serde = { version = \"1\", features = [\"derive\"] }",
             ],
-            note: "Tables and key-value pairs: the keyword has to be followed by a \
-                   name, and a TOML line's name is followed by `=`.",
+            note: "Tables and key-value pairs: by this pathless code rule the \
+                   keyword has to be followed by a name, and a TOML line's name is \
+                   followed by `=` — a file named `.toml` is read by the document \
+                   table instead, where the table headers are rows.",
         },
         Sample {
             language: "Markdown",
@@ -1753,9 +2162,9 @@ answers no rows.
                 "- `outline` sketches a file",
                 "answers no rows.",
             ],
-            note: "Headings are comment lines and prose is prose; a fenced code \
-                   line that *opens* like a declaration is a row, which the \
-                   workspace road's own test pins.",
+            note: "Headings are comment lines and prose is prose to this pathless \
+                   code rule; a file named `.md` is read by the document table \
+                   instead, where the headings are rows and prose is still prose.",
         },
         Sample {
             language: "JSX",
@@ -2385,9 +2794,10 @@ build: main.o util.o
                 ".PHONY: build",
             ],
             note: "A Makefile target (`build:`) is the same name-and-colon shape \
-                   as a YAML key, and a variable assignment is a binding: no line \
-                   of this file opens with a declaration word, and no rows is the \
-                   answer.",
+                   as a YAML key, and a variable assignment is a binding: the \
+                   pathless code rule refuses every line of this file. A file named \
+                   `Makefile` or `GNUmakefile`, or with a `.mk` extension, is read by \
+                   the document table instead, where the target lines are rows.",
         },
         Sample {
             language: "Dockerfile",
@@ -2688,11 +3098,13 @@ command! Tiny call s:helper(\"world\")
         );
     }
 
-    /// A file of no language at all: a note in prose, on disk, and this
-    /// checkout's own `Cargo.toml` — whose every line is a key and a value —
-    /// read from disk like any other file. The answer is no rows, and the
-    /// sentence that still names `read_file`: a file with nothing to declare is
-    /// a normal file, not a failure to read one.
+    /// A file of no language at all: a note in prose on disk, and a TOML file
+    /// whose every line is a key and a value — read from disk like any other
+    /// file. The answer is no rows, and the sentence that still names
+    /// `read_file`: a file with nothing to declare is a normal file, not a
+    /// failure to read one. (A file named `Cargo.toml` now outlines its table
+    /// headers through the document table; that is pinned in the TOML sample
+    /// and its sweep, not here.)
     #[test]
     fn a_file_of_no_language_answers_no_rows() {
         let dir = std::env::temp_dir().join(format!("mush-outline-notes-{}", std::process::id()));
@@ -2703,7 +3115,9 @@ command! Tiny call s:helper(\"world\")
             "# Notes\n\nThe rule reads lines, one rule for every language.\n\n- a bullet\n- another\n",
         )
         .unwrap();
-        for path in [&note, &repo_root().join("Cargo.toml")] {
+        let values = dir.join("values.toml");
+        fs::write(&values, "name = \"mush\"\ntype = \"lib\"\n").unwrap();
+        for path in [&note, &values] {
             let text = fs::read_to_string(path).unwrap();
             let outline = Outline::of(&path.display().to_string(), &text);
             assert!(
@@ -2718,6 +3132,653 @@ command! Tiny call s:helper(\"world\")
             assert!(answer.contains("read_file"), "{}", answer);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// One document format's sample: the file as it would really look, the rows
+    /// its kind's rule must answer with their line numbers, and the lines it
+    /// must refuse. The document table is the one path-aware choice in this
+    /// module, so a sample is keyed by path rather than by language name.
+    struct DocSample {
+        /// The path whose name or extension selects the kind.
+        path: &'static str,
+        /// The format, named the way the module doc names it.
+        format: &'static str,
+        /// The file's text, written at its own column.
+        text: &'static str,
+        /// Every row `text` must answer, with its 1-based line number.
+        rows: &'static [(usize, &'static str)],
+        /// Lines of `text` the kind's line rule must refuse by shape alone,
+        /// and which the walk must therefore never emit.
+        not_rows: &'static [&'static str],
+    }
+
+    /// The document kinds, one sample each: the coverage claim the module doc's
+    /// document table makes, written in the formats' own spelling.
+    const DOC_SAMPLES: &[DocSample] = &[
+        DocSample {
+            path: "docs/guide.md",
+            format: "Markdown",
+            text: "\
+# Guide
+
+Intro prose with `fn` in it.
+
+Setext title
+============
+
+## Install
+
+### Details
+
+#### Deep
+##### Deeper
+###### Deepest
+
+####### Seven hashes is prose
+
+#hashtag is prose
+",
+            rows: &[
+                (1, "# Guide"),
+                (8, "## Install"),
+                (10, "### Details"),
+                (12, "#### Deep"),
+                (13, "##### Deeper"),
+                (14, "###### Deepest"),
+            ],
+            not_rows: &[
+                "Intro prose with `fn` in it.",
+                "Setext title",
+                "============",
+                "####### Seven hashes is prose",
+                "#hashtag is prose",
+            ],
+        },
+        DocSample {
+            path: "examples/config.toml",
+            format: "TOML",
+            text: "\
+[package]
+name = \"mush\"
+type = \"lib\"
+
+[package.metadata.docs]
+all-features = true
+
+[[bin]]
+name = \"tool\"
+
+[dependencies]
+serde = { version = \"1\", features = [\"derive\"] }
+matrix = [
+  [1, 2],
+  [3, 4],
+]
+
+[ a.\"quoted.key\" ] # trailing comment
+",
+            rows: &[
+                (1, "[package]"),
+                (5, "[package.metadata.docs]"),
+                (8, "[[bin]]"),
+                (11, "[dependencies]"),
+                (18, "[ a.\"quoted.key\" ] # trailing comment"),
+            ],
+            not_rows: &[
+                "name = \"mush\"",
+                "type = \"lib\"",
+                "all-features = true",
+                "matrix = [",
+                "  [1, 2],",
+                "  [3, 4],",
+                "]",
+            ],
+        },
+        DocSample {
+            path: "Makefile",
+            format: "Makefile",
+            text: "\
+CC = gcc
+CFLAGS := -O2 -Wall
+NAME ?= build
+
+all: build test
+\t$(CC) $(CFLAGS) -o build main.o util.o
+
+build main.o: main.c
+\t$(CC) -c main.c
+
+clean:
+\trm -f build
+
+.PHONY: all clean build
+.c.o:
+\t$(CC) -c $<
+
+target:: dep1 dep2
+\techo double-colon
+
+output: VAR = value
+\techo $${VAR}
+",
+            rows: &[
+                (5, "all: build test"),
+                (8, "build main.o: main.c"),
+                (11, "clean:"),
+                (18, "target:: dep1 dep2"),
+                (21, "output: VAR = value"),
+            ],
+            not_rows: &[
+                "CC = gcc",
+                "CFLAGS := -O2 -Wall",
+                "NAME ?= build",
+                "\t$(CC) $(CFLAGS) -o build main.o util.o",
+                "\trm -f build",
+                ".PHONY: all clean build",
+                ".c.o:",
+                "\techo double-colon",
+            ],
+        },
+        DocSample {
+            path: "static/site.css",
+            format: "CSS",
+            text: "\
+body {
+  color: red;
+  content: \"hi\";
+}
+
+.card,
+.panel {
+  display: flex;
+}
+
+@media (max-width: 600px) {
+  .card {
+    display: block;
+  }
+}
+
+/* a comment */
+.unindented {
+& .nested {
+color: blue;
+}
+}
+
+#main {
+  margin: 0;
+}
+",
+            rows: &[
+                (1, "body {"),
+                (7, ".panel {"),
+                (11, "@media (max-width: 600px) {"),
+                (18, ".unindented {"),
+                (24, "#main {"),
+            ],
+            not_rows: &[
+                "  color: red;",
+                "  content: \"hi\";",
+                ".card,",
+                "  .card {",
+                "    display: block;",
+                "/* a comment */",
+                "color: blue;",
+                "  margin: 0;",
+            ],
+        },
+    ];
+
+    /// The document table, line by line: every sample's rows and their line
+    /// numbers are exact, the header carries the path's kind's own confession,
+    /// every row re-matches its kind's rule, and every `not_rows` line is in the
+    /// sample and refused by the line rule (CSS's depth-refused nested line is
+    /// pinned separately, below).
+    #[test]
+    fn every_document_kind_is_outlined_as_its_own_sample_says() {
+        for sample in DOC_SAMPLES {
+            let kind = Kind::of(sample.path);
+            assert_ne!(
+                kind,
+                Kind::Code,
+                "{}: the path selects a document kind",
+                sample.path
+            );
+            let outline = Outline::within(sample.path, sample.text, usize::MAX);
+            let expected: Vec<Definition> = sample
+                .rows
+                .iter()
+                .map(|(line, text)| Definition {
+                    line: *line,
+                    text: (*text).to_string(),
+                })
+                .collect();
+            assert_eq!(
+                outline.definitions(),
+                &expected[..],
+                "{}: rows and line numbers",
+                sample.format
+            );
+            assert_eq!(outline.total(), sample.rows.len(), "{}", sample.format);
+            let lines: Vec<&str> = sample.text.lines().collect();
+            assert_eq!(
+                outline.header(),
+                format!(
+                    "{} — {} lines; {} definitions ({})",
+                    sample.path,
+                    lines.len(),
+                    sample.rows.len(),
+                    kind.note()
+                ),
+                "{}",
+                sample.format
+            );
+            for (line, text) in sample.rows {
+                assert_eq!(lines[line - 1], *text, "{}: row {line}", sample.format);
+                assert!(
+                    kind.prefix(text).is_some(),
+                    "{}: a row must re-match its kind's rule: {text:?}",
+                    sample.format
+                );
+            }
+            for line in sample.not_rows {
+                assert!(
+                    lines.contains(line),
+                    "{}: {line:?} is not in the sample, so refusing it proves nothing",
+                    sample.format
+                );
+                assert!(
+                    !expected.iter().any(|row| row.text == *line),
+                    "{}: {line:?} must not be a row",
+                    sample.format
+                );
+                assert!(
+                    kind.prefix(line).is_none(),
+                    "{}: {line:?} must not pass the line rule",
+                    sample.format
+                );
+            }
+        }
+    }
+
+    /// A known document kind with nothing to declare still answers the
+    /// "no definitions" sentence, not a refusal — and the sentence carries that
+    /// kind's own confession, because a prose-only `.md` is still a Markdown
+    /// answer and a single-line minified `.css` is still a CSS answer.
+    #[test]
+    fn a_known_document_kind_with_nothing_to_declare_still_answers() {
+        for (path, text, expected) in [
+            (
+                "notes.md",
+                "Just prose.\n\nMore prose.\n",
+                "notes.md — 3 lines; no definitions (textual, Markdown headings, best-effort — \
+                 not a parser's answer); read_file shows the text",
+            ),
+            (
+                "values.toml",
+                "name = \"x\"\ntype = \"lib\"\n",
+                "values.toml — 2 lines; no definitions (textual, TOML table headers, best-effort \
+                 — not a parser's answer); read_file shows the text",
+            ),
+            (
+                "rules.mk",
+                "CC = gcc\nCFLAGS := -O2\n.PHONY: all\n",
+                "rules.mk — 3 lines; no definitions (textual, Makefile targets, best-effort — not \
+                 a parser's answer); read_file shows the text",
+            ),
+            (
+                "site.css",
+                "body { color: red; }\n",
+                "site.css — 1 line; no definitions (textual, CSS top-level selectors, best-effort \
+                 — not a parser's answer); read_file shows the text",
+            ),
+        ] {
+            let outline = Outline::of(path, text);
+            assert!(outline.is_empty(), "{path}: no definitions to sketch");
+            assert_eq!(outline.render(4_000, ""), expected, "{path}");
+        }
+    }
+
+    /// The confessions are the contract the app's digest reads: each kind's
+    /// header and empty answer carries its own words, and [`is_outline_answer`]
+    /// recognises every one of them as an outline answer while leaving prose
+    /// alone.
+    #[test]
+    fn every_document_kind_wears_its_own_confession() {
+        assert_eq!(
+            RULE_NOTE,
+            "textual, many languages, best-effort — not a compiler's answer"
+        );
+        assert_eq!(
+            MARKDOWN_NOTE,
+            "textual, Markdown headings, best-effort — not a parser's answer"
+        );
+        assert_eq!(
+            TOML_NOTE,
+            "textual, TOML table headers, best-effort — not a parser's answer"
+        );
+        assert_eq!(
+            MAKE_NOTE,
+            "textual, Makefile targets, best-effort — not a parser's answer"
+        );
+        assert_eq!(
+            CSS_NOTE,
+            "textual, CSS top-level selectors, best-effort — not a parser's answer"
+        );
+        assert_eq!(DOCUMENT_NOTE_TAIL, "best-effort — not a parser's answer");
+        assert!(is_outline_answer(&format!(
+            "src/lib.rs — 2 lines; 1 definition ({RULE_NOTE})"
+        )));
+        assert!(!is_outline_answer("Just prose.\n"));
+        for sample in DOC_SAMPLES {
+            let outline = Outline::of(sample.path, sample.text);
+            assert!(
+                is_outline_answer(&outline.render(10_000, "")),
+                "{}: the answer is an outline answer",
+                sample.format
+            );
+            assert!(
+                is_outline_answer(&Outline::of(sample.path, "no declarations\n").render(4_000, "")),
+                "{}: the empty answer is an outline answer too",
+                sample.format
+            );
+        }
+    }
+
+    /// A capped and room-bounded outline of every document kind: the header's
+    /// count is the file's exact total, the kept rows are the room's (plus the
+    /// one proof row), the answer paints only the room, and a cap that cannot
+    /// pay for every row says what it left — the same `Outline` machinery the
+    /// code rule gets, per kind.
+    #[test]
+    fn a_capped_document_outline_says_what_it_left() {
+        let generated: [(&str, String); 4] = [
+            (
+                "notes.md",
+                (1..=200)
+                    .map(|n| format!("# Heading {n}\n\nprose {n}\n"))
+                    .collect(),
+            ),
+            (
+                "config.toml",
+                (1..=200)
+                    .map(|n| format!("[section.{n}]\nkey = {n}\n\n"))
+                    .collect(),
+            ),
+            (
+                "Makefile",
+                (1..=200)
+                    .map(|n| format!("target_{n}: dep\n\techo {n}\n\n"))
+                    .collect(),
+            ),
+            (
+                "site.css",
+                (1..=200)
+                    .map(|n| format!(".rule-{n} {{\n  color: red;\n}}\n\n"))
+                    .collect(),
+            ),
+        ];
+        for (path, text) in &generated {
+            let kind = Kind::of(path);
+            let whole = Outline::within(path, text, usize::MAX);
+            assert_eq!(whole.total(), 200, "{path}: the file's own count");
+            assert_eq!(whole.definitions().len(), 200, "{path}");
+            let bounded = Outline::within(path, text, 10);
+            assert_eq!(
+                bounded.total(),
+                200,
+                "{path}: the count is still the file's"
+            );
+            assert_eq!(
+                bounded.definitions().len(),
+                11,
+                "{path}: the room's rows and the proof row"
+            );
+            let answer = bounded.render(1_000_000, "");
+            let shown = answer.lines().filter(|line| line.starts_with("  ")).count();
+            assert_eq!(
+                shown, 10,
+                "{path}: the room is what an answer may show: {answer}"
+            );
+            assert!(
+                answer.contains("only the first 10 of 200 definitions are shown"),
+                "{path}: a bounded answer says what it left: {answer}"
+            );
+            let capped = whole.render(700, "");
+            assert!(
+                capped.len() <= 700,
+                "{path}: {} bytes for a 700 cap",
+                capped.len()
+            );
+            assert!(
+                capped.contains("[mush: only the first "),
+                "{path}: a capped answer says what it left: {capped}"
+            );
+            assert!(
+                capped.starts_with(&format!(
+                    "{path} — {} lines; 200 definitions ({})",
+                    text.lines().count(),
+                    kind.note()
+                )),
+                "{path}: the header is the file's own: {capped}"
+            );
+        }
+    }
+
+    /// CSS's depth caveat: a line at column 0 ending in `{` inside a block is
+    /// not a top-level selector, even when the stylesheet does not indent it —
+    /// and the rule after the block closes is a row again.
+    #[test]
+    fn a_css_rule_inside_a_block_is_not_a_top_level_selector() {
+        let css = ".outer {\n& .nested {\ncolor: red;\n}\n}\n.after {\n}\n";
+        let outline = Outline::of("site.css", css);
+        assert_eq!(
+            outline.definitions(),
+            &[
+                Definition {
+                    line: 1,
+                    text: ".outer {".to_string(),
+                },
+                Definition {
+                    line: 6,
+                    text: ".after {".to_string(),
+                },
+            ]
+        );
+        assert!(Kind::Css.prefix("& .nested {").is_some());
+        assert_eq!(outline.total(), 2);
+    }
+
+    /// The document table's cut invariant: padding every sample row past
+    /// [`ROW_WIDTH`] forces the cut, and the cut row still re-matches its kind's
+    /// own rule — the shared [`cut_row`] never cuts through the heading's
+    /// hashes, the table header's closing bracket, the target's colon or the
+    /// selector's brace. The decisive markers that can sit behind
+    /// [`ROW_WIDTH`] are forced past it too, because a cut taken *before* the
+    /// marker would turn the row into something the rule refuses.
+    #[test]
+    fn every_cut_row_of_every_document_still_re_matches_its_rule() {
+        for sample in DOC_SAMPLES {
+            let kind = Kind::of(sample.path);
+            for (_, row) in sample.rows {
+                let long = match kind {
+                    Kind::Markdown => format!("{row} {}", "heading words ".repeat(10)),
+                    Kind::Toml => format!("{row} # {}", "a comment ".repeat(16)),
+                    Kind::Make => format!("{row} {}", "prereq ".repeat(20)),
+                    Kind::Css => format!("{row}{}", " ".repeat(ROW_WIDTH)),
+                    Kind::Code => unreachable!("a document sample names a document kind"),
+                };
+                assert!(
+                    long.len() > ROW_WIDTH,
+                    "{}: {row:?} was not padded past the width",
+                    sample.format
+                );
+                let outline = Outline::within(sample.path, &long, 10);
+                assert_eq!(
+                    outline.total(),
+                    1,
+                    "{}: the padded row is still one declaration: {long:?}",
+                    sample.format
+                );
+                let cut = &outline.definitions()[0].text;
+                assert!(
+                    cut.ends_with('…'),
+                    "{}: {row:?} was not cut: {cut:?}",
+                    sample.format
+                );
+                assert!(
+                    long.starts_with(cut.trim_end_matches('…')),
+                    "{}: the row is not that line, cut: {cut:?}",
+                    sample.format
+                );
+                assert!(
+                    kind.prefix(cut).is_some(),
+                    "{}: a cut row may never lie — {cut:?} does not re-match the rule",
+                    sample.format
+                );
+            }
+        }
+
+        // TOML: a table header name past ROW_WIDTH with a comment after it is
+        // cut after the closing bracket, keeping the whole bracket pair.
+        let long_header = format!("[{}]", "section.".repeat(20));
+        assert!(long_header.len() > ROW_WIDTH);
+        let with_comment = format!("{long_header} # {}", "note ".repeat(10));
+        let outline = Outline::within("long.toml", &with_comment, 10);
+        let cut = &outline.definitions()[0].text;
+        assert_eq!(cut, &format!("{long_header}…"));
+        assert!(Kind::Toml.prefix(cut).is_some(), "{cut:?}");
+        // With nothing after the bracket the whole header is the row, overlong
+        // rather than cut through its closing bracket.
+        let outline = Outline::within("long.toml", &format!("{long_header}\n"), 10);
+        assert_eq!(outline.definitions()[0].text, long_header);
+
+        // CSS: a selector past ROW_WIDTH with trailing spaces is cut after the
+        // brace; with nothing after the brace the whole line is the row.
+        let long_selector = format!("{} {{", "child ".repeat(20));
+        assert!(long_selector.len() > ROW_WIDTH);
+        let spaced = format!("{long_selector}{}", " ".repeat(20));
+        let outline = Outline::within("long.css", &spaced, 10);
+        let cut = &outline.definitions()[0].text;
+        assert_eq!(cut, &format!("{long_selector}…"));
+        assert!(Kind::Css.prefix(cut).is_some(), "{cut:?}");
+        let outline = Outline::within("long.css", &format!("{long_selector}\n"), 10);
+        assert_eq!(outline.definitions()[0].text, long_selector);
+
+        // Make: a target name past ROW_WIDTH is cut after its colon.
+        let long_target = format!("{}: dep", "target-".repeat(20));
+        assert!(long_target.len() > ROW_WIDTH);
+        let outline = Outline::within("long.mk", &long_target, 10);
+        let cut = &outline.definitions()[0].text;
+        assert_eq!(cut, &format!("{}:…", "target-".repeat(20)));
+        assert!(Kind::Make.prefix(cut).is_some(), "{cut:?}");
+    }
+
+    /// The document sweep over this checkout's own text: every `.md` under
+    /// `docs/` and the front page, and every `Cargo.toml` under `crates/` plus
+    /// the workspace's own. Nobody wrote these files for the rule's samples, so
+    /// this is where the invariant meets real prose and real manifests: rows
+    /// ascend, each row is its line cut, each row re-matches its kind's rule,
+    /// and every ATX heading line in the Markdown files really is a row. The
+    /// checkout holds no CSS or Makefile to sweep, so those two kinds are pinned
+    /// by the sample table and its forced cuts above.
+    #[test]
+    fn every_document_of_this_checkout_is_outlined_by_its_own_rule() {
+        let root = repo_root();
+        let mut markdown = Vec::new();
+        files_with_extension(&root.join("docs"), "md", &mut markdown);
+        markdown.push(root.join("README.md"));
+        markdown.sort();
+        assert!(
+            markdown.len() >= 10,
+            "the sweep found {} markdown files",
+            markdown.len()
+        );
+        let mut toml = Vec::new();
+        files_with_extension(&root.join("crates"), "toml", &mut toml);
+        toml.push(root.join("Cargo.toml"));
+        toml.sort();
+        assert!(toml.len() >= 3, "the sweep found {} TOML files", toml.len());
+
+        let mut rows = 0usize;
+        for path in &markdown {
+            let text =
+                fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let outline = Outline::within(&path.display().to_string(), &text, usize::MAX);
+            check_document_rows(path, &outline, &text, Kind::Markdown);
+            rows += outline.total();
+            for (at, line) in text.lines().enumerate() {
+                let trimmed = line.trim_start();
+                let hashes = trimmed.bytes().take_while(|byte| *byte == b'#').count();
+                let after = &trimmed[hashes..];
+                if (1..=6).contains(&hashes) && (after.is_empty() || after.starts_with([' ', '\t']))
+                {
+                    assert!(
+                        outline.definitions().iter().any(|row| row.line == at + 1),
+                        "{}:{}: an ATX heading is not a row: {line:?}",
+                        path.display(),
+                        at + 1
+                    );
+                }
+            }
+        }
+        for path in &toml {
+            let text =
+                fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let outline = Outline::within(&path.display().to_string(), &text, usize::MAX);
+            check_document_rows(path, &outline, &text, Kind::Toml);
+            rows += outline.total();
+            assert!(
+                outline.total() > 0,
+                "{}: a Cargo manifest has table headers",
+                path.display()
+            );
+        }
+        assert!(rows > 50, "the document sweep found only {rows} rows");
+    }
+
+    /// One document file's rows against its line and its kind's rule — the
+    /// same three checks every other sweep makes.
+    fn check_document_rows(path: &Path, outline: &Outline, text: &str, kind: Kind) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut last = 0usize;
+        for definition in outline.definitions() {
+            assert!(
+                definition.line > last,
+                "{}: line {} after {} — rows must ascend",
+                path.display(),
+                definition.line,
+                last
+            );
+            last = definition.line;
+            assert!(
+                definition.line >= 1 && definition.line <= lines.len(),
+                "{}:{}: line of a file with {} lines",
+                path.display(),
+                definition.line,
+                lines.len()
+            );
+            let line = lines[definition.line - 1];
+            let body = definition
+                .text
+                .strip_suffix('…')
+                .unwrap_or(&definition.text);
+            assert!(
+                line.starts_with(body),
+                "{}:{}: the row is not that line, cut: {:?}",
+                path.display(),
+                definition.line,
+                definition.text
+            );
+            assert!(
+                kind.prefix(&definition.text).is_some(),
+                "{}:{}: a row may never lie — {:?} does not re-match its kind's rule",
+                path.display(),
+                definition.line,
+                definition.text
+            );
+        }
     }
 
     /// The checkout this crate is a workspace member of: the tests that walk
@@ -2837,12 +3898,15 @@ command! Tiny call s:helper(\"world\")
             "empty.rs is empty — there are no definitions to outline"
         );
 
-        let prose = Outline::of("NOTES.md", "# Notes\n\nThe rule is textual.\n");
+        // A prose-only markdown file has no headings to sketch, and its empty
+        // answer carries Markdown's own confession: a `.md` file with no
+        // headings is still a Markdown answer, not a code one.
+        let prose = Outline::of("NOTES.md", "The rule is textual.\n\nNo headings here.\n");
         assert!(prose.is_empty());
         assert_eq!(
             prose.render(4_000, ""),
-            "NOTES.md — 3 lines; no definitions (textual, many languages, best-effort — not a \
-             compiler's answer); read_file shows the text"
+            "NOTES.md — 3 lines; no definitions (textual, Markdown headings, best-effort — not \
+             a parser's answer); read_file shows the text"
         );
     }
 

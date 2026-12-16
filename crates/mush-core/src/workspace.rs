@@ -1179,9 +1179,11 @@ impl Workspace {
     /// a Windows editor wrote is outlined from the declarations it spells
     /// rather than missed on its first line. What the rule reads as a declaration, and the
     /// invariant that a row never lies about the line it names, live in
-    /// [`crate::outline`] — this method supplies the read and nothing else. A
-    /// file with no definitions is not an error: the sentence that says so is
-    /// [`Outline::render`]'s.
+    /// [`crate::outline`] — this method supplies the read and nothing else. The
+    /// path also selects a document kind's rule there (Markdown headings, TOML
+    /// table headers, Makefile targets, CSS top-level selectors) beside the
+    /// pathless code union. A file with no definitions is not an error: the
+    /// sentence that says so is [`Outline::render`]'s.
     ///
     /// The rows the answer may hold are bounded by [`crate::outline::DEFAULT_ROOM`]
     /// — this crate's ceiling for a result the model reads ([`crate::CMD_CAP`]),
@@ -4209,18 +4211,18 @@ mod tests {
     /// keep it honest: a path that cannot be read is refused in the *window
     /// road's own words* (one whole read, so the two roads cannot disagree
     /// about what a path is), and a file with nothing to sketch answers with a
-    /// sentence rather than a refusal — a markdown file, a config and an empty
-    /// file are normal files, and "no definitions" is a fact, not a failure.
+    /// sentence rather than a refusal — a prose-only note, a config of values
+    /// and an empty file are normal files, and "no definitions" is a fact, not
+    /// a failure.
     ///
-    /// The non-Rust answers are pinned here because they are the textual rule's
-    /// declared cost. Prose with the word `fn` *inside* a sentence finds
-    /// nothing, and a TOML `type = "lib"` finds nothing (the keyword must be
-    /// followed by a name, not by `=`); but a markdown code fence whose line
-    /// *opens* with `fn sample() {}` is a row, because the rule reads lines and
-    /// the answer says on its own first line that it is not a compiler's. A
-    /// Python file is the other half of that reading: the predicate takes a line
-    /// and no path, so its keywords are a union over the world's languages, and
-    /// a `def` is a row where a `fn` is one.
+    /// The document table is pinned here through the workspace road: a `.md`
+    /// heading, a `.toml` table header, a `Makefile` target and a `.css`
+    /// selector line are rows, while prose with the word `fn` inside a sentence
+    /// finds nothing and a TOML `type = "lib"` is not a declaration. A Markdown
+    /// code fence is read by the heading rule now, so its `fn sample() {}` line
+    /// is not a row; a Python file is the other half of that reading: the code
+    /// rule takes a line and no path, so its keywords are a union over the
+    /// world's languages, and a `def` is a row where a `fn` is one.
     #[test]
     fn the_outline_road_answers_every_shape_a_path_can_have() {
         let ws = temp_workspace("outline-shapes");
@@ -4287,32 +4289,62 @@ mod tests {
             vec!["class Handler:", "    def handle(self, event):"]
         );
 
-        // A markdown file: prose finds nothing, and the answer names the road
-        // that still shows the text. A fenced line that *opens* like Rust does
-        // find something — the rule is textual, and the header says so.
+        // A markdown file: the heading is the row and prose with `fn` in it is
+        // not. A fenced line that opens like Rust is not a row either — `.md`
+        // is read by the Markdown heading rule, not the code union.
         fs::write(ws.root().join("NOTES.md"), "# Notes\nWe call fn things.\n").unwrap();
         assert_eq!(
             ws.outline("NOTES.md").unwrap().render(4_000, ""),
-            "NOTES.md — 2 lines; no definitions (textual, many languages, best-effort — not a \
-             compiler's answer); read_file shows the text"
+            "NOTES.md — 2 lines; 1 definition (textual, Markdown headings, best-effort — not a \
+             parser's answer)\n\n  1  # Notes"
         );
         fs::write(
             ws.root().join("SNIPPET.md"),
             "# Sample\n\n```rust\nfn sample() {}\n```\n",
         )
         .unwrap();
-        let fenced = ws.outline("SNIPPET.md").unwrap().render(4_000, "");
-        assert!(fenced.contains("1 definition"), "{fenced}");
-        assert!(fenced.contains("  4  fn sample() {}"), "{fenced}");
+        assert_eq!(
+            ws.outline("SNIPPET.md").unwrap().render(4_000, ""),
+            "SNIPPET.md — 5 lines; 1 definition (textual, Markdown headings, best-effort — not a \
+             parser's answer)\n\n  1  # Sample"
+        );
+        // A prose-only markdown file has no headings, and the answer still names
+        // the road that shows the text, with Markdown's own confession.
+        fs::write(ws.root().join("PLAIN.md"), "We call fn things.\n").unwrap();
+        assert_eq!(
+            ws.outline("PLAIN.md").unwrap().render(4_000, ""),
+            "PLAIN.md — 1 line; no definitions (textual, Markdown headings, best-effort — not a \
+             parser's answer); read_file shows the text"
+        );
 
-        // A config: `type = "lib"` is not a Rust declaration, because the
-        // keyword is followed by `=` and not by a name.
+        // A TOML manifest: its table headers are rows; a key and value is not.
         fs::write(
             ws.root().join("Cargo.toml"),
             "[package]\nname = \"x\"\ntype = \"lib\"\n",
         )
         .unwrap();
-        assert!(ws.outline("Cargo.toml").unwrap().is_empty());
+        assert_eq!(
+            ws.outline("Cargo.toml").unwrap().render(4_000, ""),
+            "Cargo.toml — 3 lines; 1 definition (textual, TOML table headers, best-effort — not \
+             a parser's answer)\n\n  1  [package]"
+        );
+
+        // A Makefile: a target at column 0 is a row, a recipe line is not.
+        fs::write(ws.root().join("Makefile"), "all: build\n\tcc\n").unwrap();
+        assert_eq!(
+            ws.outline("Makefile").unwrap().render(4_000, ""),
+            "Makefile — 2 lines; 1 definition (textual, Makefile targets, best-effort — not a \
+             parser's answer)\n\n  1  all: build"
+        );
+
+        // A stylesheet: a top-level selector line ending in `{` is a row, and
+        // the property under it is not.
+        fs::write(ws.root().join("site.css"), ".a, .b {\n  color: red;\n}\n").unwrap();
+        assert_eq!(
+            ws.outline("site.css").unwrap().render(4_000, ""),
+            "site.css — 3 lines; 1 definition (textual, CSS top-level selectors, best-effort — \
+             not a parser's answer)\n\n  1  .a, .b {"
+        );
 
         // A CRLF file: the rows are the lines' own text — an ending is not a
         // line's text — and the same sentence the window road writes says so.
