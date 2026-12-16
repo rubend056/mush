@@ -453,8 +453,32 @@ pub struct BarPane {
     /// The rank is carried rather than a colour because the colour is a
     /// painting decision and the order is not.
     pub word: Option<(Rank, String)>,
-    /// The facts line, when the bar has the second row for it.
-    pub facts: Option<String>,
+    /// The facts line, when the bar has the second row for it: the left group
+    /// `host │ cwd │ branch` and the right group `model · provider · ctx`,
+    /// already laid out and elided for the bar's width.
+    pub facts: Option<Vec<FactSpan>>,
+}
+
+/// What one run of the facts line wears. The host's hue is resolved at paint
+/// time against the terminal (`Theme::host`), so the screen carries the role
+/// rather than the colour, the same split [`BarPane::word`]'s [`Rank`] makes
+/// for the bar's first row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactInk {
+    /// The hostname, in the stable hue its own bytes hash to.
+    Host,
+    /// The workspace path, bold and in the terminal's own ink.
+    Cwd,
+    /// Separators, the branch and the whole right group: the dim gray the
+    /// line has always worn.
+    Dim,
+}
+
+/// One painted run of the facts line: its text and the [`FactInk`] it wears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactSpan {
+    pub text: String,
+    pub ink: FactInk,
 }
 
 /// The modal list `/model`, `/provider` and `/notes` are read in.
@@ -1009,10 +1033,22 @@ fn bar_word(status: Option<(&str, StatusKind)>, tree: Option<&str>) -> Option<(R
     Rank::last_word(alert, tree, said).map(|(rank, text)| (rank, text.to_string()))
 }
 
-/// `⌂ ~/p/demo │ master ±3 +12−3 │ qwen2.5-coder · ctx 3.1k/6.4k (fold 5.8k) ~8k
-/// │ /help` — the stable facts, in the order that matters, cut from the right
-/// when the terminal is narrow.
-fn facts_line(app: &App, width: usize) -> String {
+/// ` odin │ ~/p/mush │ main ±3 +12−3 · 5s ago     qwen2.5-coder · custom · ctx
+/// 3.1k/6.4k (fold 5.8k) ~8k` at 100 columns — the stable facts, in the order
+/// that matters, left group first and the right group flush right, with every
+/// cell dropped whole when the terminal is narrow.
+///
+/// The host is the machine `uname(2)` names, the workspace path is
+/// HOME-shortened, the branch is [`git_cell`], and the right group is the
+/// model, the provider and the context meter. The host and the cwd are the
+/// floor (host and cwd are never dropped — the left group's first two cells),
+/// the right group drops from its left before the branch goes, and a cell is
+/// never cut mid-number. Everything the outside world wrote is defanged here:
+/// the workspace path can be `mkdir $'\e[2J'`, the hostname is the kernel's
+/// word, and the model is an endpoint's (`Config::model_label` sanitizes it,
+/// and the provider row's name is a home config's); the branch is git's own
+/// ref name and the meter is numbers.
+fn facts_line(app: &App, width: usize) -> Vec<FactSpan> {
     let root = app.ws.root_str();
     let home = std::env::var("HOME").unwrap_or_default();
     // `~` only stands for the home *directory*: `/home/ru` must not elide
@@ -1027,31 +1063,142 @@ fn facts_line(app: &App, width: usize) -> String {
     } else {
         root
     };
-    // The workspace path is the one part of this line an outside hand wrote —
-    // `mkdir $'\e[2J'` is legal — and the painter paints the facts whole, so
-    // the cell is defanged here, where the frame's word is built, exactly as
-    // `App::set_status` defangs the bar's own word (PM1/IN5). The rest of the
-    // line is mush's: the git cell is a ref name git itself forbids controls
-    // in, the label is sanitized where it is built and the meter is numbers.
-    let mut cells = vec![format!(" ⌂ {}", sanitize(&shown))];
-    if let Some(git) = &app.git {
-        cells.push(git_cell(git, app.git_age()));
+    let branch = app.git.as_ref().map(|git| git_cell(git, app.git_age()));
+    facts_layout(
+        &hostname(),
+        &sanitize(&shown),
+        branch.as_deref(),
+        &app.cfg().model_label(),
+        &sanitize(&app.cfg().provider.name),
+        &app.context_meter(),
+        width,
+    )
+}
+
+/// The machine's hostname, from `uname(2)`'s nodename, defanged like every
+/// other string the frame paints. It is also the input to the host's stable
+/// hue, so the painted word and the bytes hashed are one string.
+pub(crate) fn hostname() -> String {
+    let uname = rustix::system::uname();
+    sanitize(&String::from_utf8_lossy(uname.nodename().to_bytes()))
+}
+
+/// Lay the facts line out for `width` columns: the left group
+/// `host │ cwd │ branch` at the left edge and the right group `model ·
+/// provider · ctx` flush right, every cell whole and dropped in rank order
+/// when there is not room for both.
+///
+/// This is [`elide`]'s rule for the one line with two groups and inks: a
+/// cell cut mid-number or mid-path is not the fact it claims, so one goes
+/// whole. The left group is one cell at a time from its right; the right
+/// group goes from *its* left first — `model`, then `provider`, then `ctx` —
+/// and only then does the branch go. The host and the cwd are the floor and
+/// are never dropped: at a width too narrow even for them the floor is what
+/// comes back (the frame clips it, as [`elide`]'s floor is clipped), because
+/// a blank bar would lose the one fact saying which machine and tree the
+/// screen is about. While the right group is painted, at least one column
+/// separates it from the left group, and the rest of the slack before it is
+/// what makes the group right-aligned.
+///
+/// `width` is the bar's whole width, the leading space included. Each returned
+/// span carries its text and [`FactInk`] so the painter can resolve the host's
+/// hue against the terminal without this module knowing a colour.
+pub(crate) fn facts_layout(
+    host: &str,
+    cwd: &str,
+    branch: Option<&str>,
+    model: &str,
+    provider: &str,
+    ctx: &str,
+    width: usize,
+) -> Vec<FactSpan> {
+    let mut left = vec![fact(host, FactInk::Host), fact(cwd, FactInk::Cwd)];
+    if let Some(branch) = branch {
+        left.push(fact(branch, FactInk::Dim));
     }
-    cells.push(format!("{} · {}", app.cfg().label(), app.context_meter()));
-    // The workspace cell is never given up: it is the one fact that says which
-    // tree the screen is about, so it is this line's floor.
-    elide(&cells, " │ ", "", &cells[0], width)
+    let right = [
+        fact(model, FactInk::Dim),
+        fact(provider, FactInk::Dim),
+        fact(ctx, FactInk::Dim),
+    ];
+    // The host and the cwd are the floor, never dropped. The right group is
+    // ranked first from its left: each candidate keeps the suffix of `right`
+    // that survives one more dropped cell, until the group is gone.
+    let floor = 2;
+    let mut candidates: Vec<(usize, usize)> = (0..=right.len())
+        .map(|dropped| (left.len(), right.len() - dropped))
+        .collect();
+    if left.len() > floor {
+        candidates.push((floor, 0));
+    }
+    for (kept_left, kept_right) in candidates {
+        let right_part = &right[right.len() - kept_right..];
+        let left_width = 1 + cells_width(&left[..kept_left], " │ ");
+        let right_width = cells_width(right_part, " · ");
+        // A painted right group never touches the left group: one column is
+        // the least the gap between them may be.
+        let gap = usize::from(!right_part.is_empty());
+        if left_width + gap + right_width <= width {
+            return assemble_facts(&left[..kept_left], right_part, width);
+        }
+    }
+    assemble_facts(&left[..floor], &[], width)
+}
+
+/// One facts cell: the text it says and the ink it wears.
+fn fact(text: impl Into<String>, ink: FactInk) -> FactSpan {
+    FactSpan {
+        text: text.into(),
+        ink,
+    }
+}
+
+/// The width of `cells` joined by `separator`: the same [`UnicodeWidthStr`]
+/// measure [`elide`] uses, without building the joined string.
+fn cells_width(cells: &[FactSpan], separator: &str) -> usize {
+    let separator = UnicodeWidthStr::width(separator);
+    cells
+        .iter()
+        .map(|cell| UnicodeWidthStr::width(cell.text.as_str()))
+        .sum::<usize>()
+        + separator * cells.len().saturating_sub(1)
+}
+
+/// Join the kept left and right cells into painted spans, padding the gap so
+/// the right group ends on the last column of `width`.
+fn assemble_facts(left: &[FactSpan], right: &[FactSpan], width: usize) -> Vec<FactSpan> {
+    let mut spans = vec![fact(" ", FactInk::Dim)];
+    for (at, cell) in left.iter().enumerate() {
+        if at > 0 {
+            spans.push(fact(" │ ", FactInk::Dim));
+        }
+        spans.push(cell.clone());
+    }
+    if !right.is_empty() {
+        let used = 1 + cells_width(left, " │ ") + cells_width(right, " · ");
+        let gap = width.saturating_sub(used);
+        if gap > 0 {
+            spans.push(fact(" ".repeat(gap), FactInk::Dim));
+        }
+        for (at, cell) in right.iter().enumerate() {
+            if at > 0 {
+                spans.push(fact(" · ", FactInk::Dim));
+            }
+            spans.push(cell.clone());
+        }
+    }
+    spans
 }
 
 /// Drop cells from the right until the line fits: one rule for every line that
-/// is built this way — the two panes' titles, the facts under them, and the
-/// bar's idle hint — and the one home of it (finding D9).
+/// is built this way — the two panes' titles and the bar's idle hint — and the
+/// one home of it (finding D9). The facts line has two groups and inks, so its
+/// form of the same rule is [`facts_layout`], beside this.
 ///
 /// A cell goes whole, because a clause cut mid-number (`Σ +324 −`, `2 waitin`)
 /// is a count that is not the count, and a hint cut mid-word names no key. The
 /// first cell is never given up, and `floor` is what is painted when even it
-/// does not fit: the pane keeps its own name, the facts line keeps the `⌂` cell
-/// that says which tree the screen is about, and the hint keeps its first
+/// does not fit: the pane keeps its own name, and the hint keeps its first
 /// clause. `prefix` opens every kept line, so the separator *inside* the line
 /// (` · `, ` │ `) and the one joining it to what precedes are each said once.
 ///
@@ -2169,6 +2316,163 @@ mod tests {
         // An empty branch is a detached HEAD, not a blank cell.
         let detached = git::RepoStatus::default();
         assert_eq!(git_cell(&detached, None), "detached");
+    }
+
+    /// The facts line's cells and separators: the left group is
+    /// `host │ cwd │ branch` and the right group is `model · provider · ctx`,
+    /// with the right group ending on the last column of the bar. The old
+    /// `⌂` mark is gone from the line, and the host and cwd are the only two
+    /// cells wearing their own inks.
+    #[test]
+    fn the_facts_line_lays_out_the_left_and_right_groups_in_order() {
+        let spans = facts_layout(
+            "odin",
+            "~/p/mush",
+            Some("main ±3 +12−3 · 5s ago"),
+            "qwen2.5-coder",
+            "custom",
+            "ctx 3.1k/6.4k (fold 5.8k) ~8k",
+            100,
+        );
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        assert_eq!(
+            text,
+            concat!(
+                " odin │ ~/p/mush │ main ±3 +12−3 · 5s ago",
+                "     ",
+                "qwen2.5-coder · custom · ctx 3.1k/6.4k (fold 5.8k) ~8k",
+            )
+        );
+        assert_eq!(UnicodeWidthStr::width(text.as_str()), 100);
+        assert!(!text.contains('⌂'), "the home mark is gone: {text}");
+        let with = |ink: FactInk| -> Vec<&str> {
+            spans
+                .iter()
+                .filter(|span| span.ink == ink)
+                .map(|span| span.text.as_str())
+                .collect()
+        };
+        assert_eq!(with(FactInk::Host), vec!["odin"]);
+        assert_eq!(with(FactInk::Cwd), vec!["~/p/mush"]);
+        let dim = with(FactInk::Dim);
+        assert_eq!(dim[0], " ", "the line keeps its leading column");
+        for cell in [
+            "main ±3 +12−3 · 5s ago",
+            "qwen2.5-coder",
+            "custom",
+            "ctx 3.1k/6.4k (fold 5.8k) ~8k",
+        ] {
+            assert!(dim.contains(&cell), "{cell:?} is a dim cell: {dim:?}");
+        }
+        assert!(dim.contains(&" │ ") && dim.contains(&" · "));
+    }
+
+    /// The facts line drops whole cells in rank order: the right group from
+    /// its left (`model`, then `provider`, then `ctx`), then the branch; the
+    /// host and the cwd are the floor and survive every width, and while the
+    /// right group is painted it stays flush against the right edge with at
+    /// least one column of gap.
+    #[test]
+    fn the_facts_line_elides_the_right_group_then_the_branch() {
+        let text = |spans: &[FactSpan]| -> String {
+            spans.iter().map(|span| span.text.as_str()).collect()
+        };
+        let layout = |width: usize| {
+            facts_layout(
+                "odin",
+                "~/p/mush",
+                Some("main"),
+                "model",
+                "prov",
+                "ctx",
+                width,
+            )
+        };
+        // ` odin │ ~/p/mush │ main` is 23 columns, `model · prov · ctx` 18 and
+        // the gap between them at least one: 42 fits every cell. One column
+        // fewer drops `model`; 34 is the last width holding `prov · ctx`; 27
+        // the last holding `ctx`; 23 the last holding the branch; 16 the last
+        // holding the floor.
+        let cases = [
+            (100, "model · prov · ctx", None),
+            (42, "model · prov · ctx", None),
+            (41, "prov · ctx", Some("model")),
+            (34, "prov · ctx", Some("model")),
+            (33, "ctx", Some("prov")),
+            (27, "ctx", Some("prov")),
+            (26, "main", Some("ctx")),
+            (23, "main", Some("ctx")),
+            (22, " ~/p/mush", Some("main")),
+            (16, " ~/p/mush", Some("main")),
+            (0, "~/p/mush", Some("main")),
+        ];
+        for (width, kept, dropped) in cases {
+            let spans = layout(width);
+            let line = text(&spans);
+            assert!(line.contains(kept), "width {width}: {line:?} lost {kept:?}");
+            if let Some(dropped) = dropped {
+                assert!(
+                    !line.contains(dropped),
+                    "width {width}: {line:?} still carries {dropped:?}"
+                );
+            }
+            let painted_right =
+                line.contains("ctx") || line.contains("prov") || line.contains("model");
+            if painted_right {
+                assert_eq!(
+                    UnicodeWidthStr::width(line.as_str()),
+                    width,
+                    "width {width}: the right group is flush right in {line:?}"
+                );
+            } else if width >= 23 {
+                assert_eq!(line, " odin │ ~/p/mush │ main");
+            } else {
+                assert_eq!(line, " odin │ ~/p/mush", "width {width}: the floor");
+                assert!(spans.iter().any(|span| span.ink == FactInk::Host));
+                assert!(spans.iter().any(|span| span.ink == FactInk::Cwd));
+            }
+        }
+    }
+
+    /// The facts line built from the app reads the live cells: `uname`'s
+    /// nodename for the host, the workspace path, the branch with its stale-age
+    /// suffix, the model without ` @ endpoint`, the provider row's name and the
+    /// context meter verbatim.
+    #[test]
+    fn the_facts_line_reads_its_cells_from_the_app() {
+        let (mut app, _rx, _root) = frame_app("facts-cells");
+        app.cell.edit(|cfg| cfg.set_model("qwen2.5-coder"));
+        app.git = Some(git::RepoStatus {
+            branch: "main".to_string(),
+            dirty: 3,
+            stat: git::Stat {
+                files: 1,
+                added: 12,
+                removed: 3,
+            },
+        });
+        app.git_at = Some(std::time::Instant::now() - Duration::from_secs(30));
+        let spans = facts_line(&app, 200);
+        let text: String = spans.iter().map(|span| span.text.as_str()).collect();
+        let host = hostname();
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.ink == FactInk::Host && span.text == host),
+            "the host cell is the machine's hostname: {spans:?}"
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|span| span.ink == FactInk::Cwd && span.text == sanitize(&app.ws.root_str())),
+            "the cwd cell is the workspace path: {spans:?}"
+        );
+        assert!(text.contains("main ±3 +12−3 · 30s ago"), "{text}");
+        assert!(text.contains("qwen2.5-coder"), "{text}");
+        assert!(text.contains("custom"), "{text}");
+        assert!(text.contains(&app.context_meter()), "{text}");
+        assert!(!text.contains('@'), "the endpoint is gone: {text}");
+        assert!(!text.contains('⌂'), "the home mark is gone: {text}");
     }
 
     /// A row whose parent the history window reaped used to be painted as if

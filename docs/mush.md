@@ -897,20 +897,27 @@ failure, the quit prompt) beats the tree's own line (a napping root that will
 resume by itself), which beats a said line (a stop, a job's report, a command's
 answer), which beats the idle hint. It is forbidden from showing what a row or
 the transcript already carries. Line two (on terminals at least **24** rows tall)
-is the stable facts, elided from the right:
+is the stable facts: the left group `host │ cwd │ branch` and the right-aligned
+group `model · provider · ctx`, each cell dropped whole when the terminal is
+narrow — the right group from its left first (`model`, then `provider`, then
+`ctx`), then the branch; the host and the workspace path are the floor:
 
 ```
-⌂ ~/p/mush │ master ±3 +12−3 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k (fold 387.4k) ~500k
+ odin │ ~/p/mush │ master ±3 +12−3    deepseek-flash · deepseek · ctx 12k/430.5k (fold 387.4k) ~500k
 ```
 
-`±3` counts paths with uncommitted changes, `+12−3` the line delta against
-`HEAD`, and the meter weighs the conversation against the history budget the run
-trims and folds at, where the fold's trigger sits inside it, and the window
-itself: the one-column mark names the road the number came by — `~` assumed from
-mush's model table, `≈` advertised by the endpoint's model list, `≤` named by the
-endpoint in a refusal, and no mark when you stated it yourself (`--print-config`
-and `/context` name the road in words). `full` marks the budget and `over` one
-byte past it. The ranking is `chat::Rank`; the line is `screen::facts_line`.
+The host wears a stable hue hashed from its hostname into the same palette as
+the workspace accent, the cwd is bold with no colour of its own, and the branch
+and the right group stay dim. `±3` counts paths with uncommitted changes,
+`+12−3` the line delta against `HEAD`, and the meter weighs the conversation
+against the history budget the run trims and folds at, where the fold's trigger
+sits inside it, and the window itself: the one-column mark names the road the
+number came by — `~` assumed from mush's model table, `≈` advertised by the
+endpoint's model list, `≤` named by the endpoint in a refusal, and no mark when
+you stated it yourself (`--print-config` and `/context` name the road in words).
+`full` marks the budget and `over` one byte past it. The ranking is
+`chat::Rank`; the line is `screen::facts_line` and its layout is
+`screen::facts_layout`.
 
 **R3 — size tiers with a floor.** `w<40 || h<10` → a single notice, centred on
 both axes, that always names 40×10, and below it every key is refused except
@@ -970,7 +977,7 @@ row painter, and a whole frame at 100×28 with one row per mark:
 │                                ││›                                                               │
 └────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
  chat  spawned #8 (orphan) — its parent was reaped
- ⌂ ~/p/demo │ master ±3 +324−40 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k ~500k
+ odin │ ~/p/demo │ master ±3 +324−40                deepseek-flash · deepseek · ctx 12k/430.5k ~500k
 ```
 <!-- /generated: frame -->
 

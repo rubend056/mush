@@ -17,10 +17,13 @@
 //! body gray, and the agents pane's two delta inks — stays fixed: a failure
 //! reads the same in every workspace. The delta's pair is the content's only
 //! ink with bytes of its own, so it is resolved by the theme in the form the
-//! terminal announced ([`Theme::added`], [`Theme::removed`]).
+//! terminal announced ([`Theme::added`], [`Theme::removed`]). The facts line's
+//! host cell is the one more ink with bytes: the hostname's own stable hue
+//! ([`Theme::host`]), which names the machine rather than the workspace and
+//! follows the same terminal form.
 
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
@@ -29,8 +32,8 @@ use unicode_width::UnicodeWidthStr;
 use mush_core::text::fit_row;
 
 use crate::app::{
-    elide, AgentRow, AgentsPane, BarPane, ChatPane, Focus, PickerPane, PlacePiece, Rank, Screen,
-    SelectRows,
+    elide, AgentRow, AgentsPane, BarPane, ChatPane, FactInk, Focus, PickerPane, PlacePiece, Rank,
+    Screen, SelectRows,
 };
 use crate::theme::Theme;
 
@@ -591,10 +594,25 @@ fn draw_status(frame: &mut Frame, pane: &BarPane, focus: Focus, theme: &Theme) {
     let rows = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(pane.area);
     frame.render_widget(Paragraph::new(line), rows[0]);
     if let Some(facts) = &pane.facts {
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::styled(facts.clone(), dim()))),
-            rows[1],
-        );
+        let spans: Vec<Span> = facts
+            .iter()
+            .map(|fact| {
+                let style = match fact.ink {
+                    // The host's hue is resolved here, against the terminal's
+                    // form, because `app` builds words and this module owns
+                    // every colour (`Theme::host`).
+                    FactInk::Host => Style::default().fg(theme.host(&fact.text)),
+                    // Bold and no colour: the path is content and the terminal's
+                    // own ink, not a hue or a dim gray.
+                    FactInk::Cwd => Style::default().add_modifier(Modifier::BOLD),
+                    // The branch, the separators and the right group stay the
+                    // dim the whole line used to wear.
+                    FactInk::Dim => dim(),
+                };
+                Span::styled(fact.text.clone(), style)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(Line::from(spans)), rows[1]);
     }
 }
 
@@ -944,6 +962,89 @@ pub(crate) mod tests {
         assert_eq!(style_at(&buffer, 1, 1).fg, Some(Color::Black));
         assert_eq!(style_at(&buffer, 1, 1).bg, Some(theme.accent()));
         assert_eq!(style_at(&buffer, 1, 4).fg, Some(Color::DarkGray));
+    }
+
+    /// The facts line's three inks reach a frame: the host wears the hue its
+    /// hostname hashes to in the terminal's form (`Rgb` on truecolor, the
+    /// nearest xterm-256 entry otherwise), the cwd is bold with no colour of
+    /// its own, and the branch, separators and right group keep the dim gray
+    /// the whole line used to wear. The right group ends on the last column and
+    /// the old `⌂` mark is gone.
+    #[test]
+    fn the_facts_line_paints_the_hosts_hue_and_the_bold_workspace() {
+        let paint = |theme: &Theme| {
+            let area = Rect::new(0, 0, 100, 2);
+            let facts = crate::app::facts_layout(
+                "odin",
+                "~/p/mush",
+                Some("main ±3 +12−3"),
+                "qwen2.5-coder",
+                "custom",
+                "ctx 3.1k/6.4k (fold 5.8k) ~8k",
+                area.width as usize,
+            );
+            let pane = BarPane {
+                area,
+                word: None,
+                facts: Some(facts),
+            };
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| draw_status(frame, &pane, Focus::Chat, theme))
+                .unwrap();
+            terminal.backend().buffer().clone()
+        };
+        let theme = |colorterm: Option<&str>, term: Option<&str>| {
+            Theme::resolve(
+                &EnvText {
+                    theme: None,
+                    colorterm: colorterm.map(str::to_string),
+                    term: term.map(str::to_string),
+                },
+                std::path::Path::new("/work"),
+            )
+            .unwrap()
+        };
+        let truecolor = theme(Some("truecolor"), None);
+        let buffer = paint(&truecolor);
+        let row: String = (0..100).map(|x| buffer[(x, 1)].symbol()).collect();
+        assert_eq!(
+            UnicodeWidthStr::width(row.trim_end()),
+            100,
+            "the right group ends on the last column: {row:?}"
+        );
+        assert!(!row.contains('⌂'), "{row:?}");
+        let at = |needle: &str| {
+            let byte = row
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is painted: {row:?}"));
+            UnicodeWidthStr::width(&row[..byte]) as u16
+        };
+        let host = style_at(&buffer, at("odin"), 1);
+        assert_eq!(host.fg, Some(truecolor.host("odin")));
+        assert!(matches!(host.fg, Some(Color::Rgb(..))), "{host:?}");
+        assert!(!host.add_modifier.contains(Modifier::BOLD));
+        let cwd = style_at(&buffer, at("~/p/mush"), 1);
+        assert!(
+            matches!(cwd.fg, None | Some(Color::Reset)),
+            "the cwd has no colour: {cwd:?}"
+        );
+        assert!(cwd.add_modifier.contains(Modifier::BOLD));
+        let branch = style_at(&buffer, at("main"), 1);
+        assert_eq!(branch.fg, Some(Color::DarkGray));
+        assert!(!branch.add_modifier.contains(Modifier::BOLD));
+        for cell in ["qwen2.5-coder", "custom", "ctx 3.1k"] {
+            let style = style_at(&buffer, at(cell), 1);
+            assert_eq!(style.fg, Some(Color::DarkGray), "{cell}: {style:?}");
+            assert!(!style.add_modifier.contains(Modifier::BOLD));
+        }
+        // The same line on a 256-colour terminal resolves the host's hue to the
+        // nearest indexed entry rather than truecolor bytes.
+        let indexed_theme = theme(None, Some("xterm-256color"));
+        let indexed = paint(&indexed_theme);
+        let host = style_at(&indexed, at("odin"), 1);
+        assert_eq!(host.fg, Some(indexed_theme.host("odin")));
+        assert!(matches!(host.fg, Some(Color::Indexed(_))), "{host:?}");
     }
 
     /// An agents pane at `area` with the tree's four leading shapes — an idle

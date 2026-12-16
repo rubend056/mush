@@ -1041,16 +1041,29 @@ impl Config {
     /// facts line. The id that is sent back in a request is [`Config::model`],
     /// which this does not touch.
     pub fn label(&self) -> String {
-        let model = if self.model.is_empty() {
-            "no model".to_string()
-        } else {
-            crate::text::sanitize(self.model.rsplit('/').next().unwrap_or(&self.model))
-        };
+        let model = self.model_label();
         let endpoint = match self.provider.display_endpoint.as_deref() {
             Some(endpoint) if self.on_the_providers_own_endpoint() => endpoint.to_string(),
             _ => self.base_url.clone(),
         };
         format!("{model} @ {endpoint}")
+    }
+
+    /// The model id as the bar names it, without the ` @ endpoint` half of
+    /// [`Self::label`]: the model in force without its namespace, the `no
+    /// model` fallback, and the same defanging an endpoint-chosen id needs on
+    /// every terminal-bound surface.
+    ///
+    /// The facts line names the model and the provider in separate cells, so
+    /// it asks for this half rather than slicing [`Self::label`]'s string: the
+    /// two cannot disagree about which spelling of an endpoint's own id is
+    /// safe to paint.
+    pub fn model_label(&self) -> String {
+        if self.model.is_empty() {
+            "no model".to_string()
+        } else {
+            crate::text::sanitize(self.model.rsplit('/').next().unwrap_or(&self.model))
+        }
     }
 }
 
@@ -2931,6 +2944,23 @@ base_url = "http://a:1"
     fn label_falls_back_when_no_model() {
         let cfg = Config::new("http://x:1", "", None);
         assert_eq!(cfg.label(), "no model @ http://x:1");
+    }
+
+    /// The model half of the label is the facts line's model cell: the same
+    /// namespace trim, unset fallback and defanging, with no endpoint.
+    #[test]
+    fn the_model_label_is_the_label_without_its_endpoint() {
+        let cfg = Config::new("http://x:1", "vendor/qwen2.5-coder", None);
+        assert_eq!(cfg.model_label(), "qwen2.5-coder");
+        assert_eq!(cfg.label(), "qwen2.5-coder @ http://x:1");
+        assert_eq!(
+            Config::new("http://x:1", "", None).model_label(),
+            "no model"
+        );
+        let hostile = "boom\rREST \x1b]0;PWNED\x07mock";
+        let cfg = Config::new("http://x:1", hostile, None);
+        assert_eq!(cfg.model_label(), "boom␍REST mock");
+        assert_eq!(cfg.model, hostile, "the id a request sends is untouched");
     }
 
     /// A provider's display endpoint is a shortening of the URL it owns, so it

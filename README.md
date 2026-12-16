@@ -36,7 +36,7 @@ and see what changed.
 │ thinking 4s · .mush/wt/1 · gi… ││›                                                               │
 └────────────────────────────────┘└────────────────────────────────────────────────────────────────┘
  chat  Tab cycles panes · /help lists commands · Ctrl-P picks a model
- ⌂ ~/p/demo │ master ±3 +12−3 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k ~500k
+ odin │ ~/p/demo │ master ±3 +12−3                  deepseek-flash · deepseek · ctx 12k/430.5k ~500k
 ```
 <!-- /generated: frame -->
 
@@ -397,11 +397,15 @@ report, a command's answer — or the one derived fact the rows only imply (a ro
 that ended its turn with children still working and will resume by itself), else
 a fading status, else a hint. It never repeats the activity a row and the
 transcript already show. The **second line** (on terminals at least 24 rows
-tall) is the stable facts: the workspace, the branch and its delta, the model,
-and the context meter.
+tall) is the stable facts: the machine's hostname in a hue hashed from its own
+name, the workspace path in bold, the branch and its delta, and the model,
+provider and context meter right-aligned — the left group `host │ cwd │ branch`,
+the right group `model · provider · ctx`. Narrow terminals drop the right group
+from its left first (`model`, then `provider`, then `ctx`), then the branch; the
+host and the path are never dropped.
 
 ```
-⌂ ~/p/mush │ master ±3 +12−3 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k (fold 387.4k) ~500k
+ odin │ ~/p/mush │ master ±3 +12−3    deepseek-flash · deepseek · ctx 12k/430.5k (fold 387.4k) ~500k
 ```
 
 Terminals narrower than 80 columns (or shorter than 20 rows) get a **compact**

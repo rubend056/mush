@@ -368,7 +368,9 @@ pub(crate) mod tests {
 
     use crate::agent::{CallFacts, CallOutcome, Measure, Tone};
     use crate::app::call_grid;
-    use crate::app::screen::{AgentsPane, BarPane, ChatPane, InputPane, Panes, Screen};
+    use crate::app::screen::{
+        facts_layout, AgentsPane, BarPane, ChatPane, FactSpan, InputPane, Panes, Screen,
+    };
     use crate::app::symbols::Symbols;
     use crate::app::{AgentId, AgentRow, Focus, Painted, PlacePiece, Rank};
     use crate::ui::{dim, HINT};
@@ -842,6 +844,21 @@ pub(crate) mod tests {
         }
     }
 
+    /// The sample frames' facts line, laid out by the same function the real
+    /// bar uses: the sample host `odin`, a demo workspace, and the deepseek
+    /// provider the fixture's model names. The bar is 100 columns wide.
+    fn sample_facts(branch: &str) -> Vec<FactSpan> {
+        facts_layout(
+            "odin",
+            "~/p/demo",
+            Some(branch),
+            "deepseek-flash",
+            "deepseek",
+            "ctx 12k/430.5k ~500k",
+            100,
+        )
+    }
+
     /// A sample frame's `Screen` at 100×28: the layout `App::screen` works out
     /// at that size — a 34-column tree, the chat beside it, a two-row bar —
     /// with a fixture's words. The trees' title is elided by `screen::elide`,
@@ -860,7 +877,7 @@ pub(crate) mod tests {
         footer: Vec<Line<'static>>,
         transcript: Vec<Line<'static>>,
         word: Option<(Rank, String)>,
-        facts: &str,
+        facts: Vec<FactSpan>,
     ) -> Screen {
         const WIDTH: u16 = 100;
         const HEIGHT: u16 = 28;
@@ -928,7 +945,7 @@ pub(crate) mod tests {
             bar: BarPane {
                 area: Rect::new(0, HEIGHT - 2, WIDTH, 2),
                 word,
-                facts: Some(facts.to_string()),
+                facts: Some(facts),
             },
             picker: None,
             focus: Focus::Chat,
@@ -1027,7 +1044,7 @@ pub(crate) mod tests {
             ],
             transcript,
             None,
-            " ⌂ ~/p/demo │ master ±3 +12−3 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k ~500k",
+            sample_facts("master ±3 +12−3"),
         )
     }
 
@@ -1133,7 +1150,7 @@ pub(crate) mod tests {
                 Rank::Said,
                 "spawned #8 (orphan) — its parent was reaped".to_string(),
             )),
-            " ⌂ ~/p/demo │ master ±3 +324−40 │ deepseek-flash @ deepseek.com · ctx 12k/430.5k ~500k",
+            sample_facts("master ±3 +324−40"),
         )
     }
 }

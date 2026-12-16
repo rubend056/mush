@@ -673,8 +673,8 @@ fn help_text() -> String {
 /// conversation back and did not, and the fresh empty one on screen is not what
 /// the human left here.
 ///
-/// Paths are shown relative to the workspace: the bar already names where that
-/// is (`⌂ …`), and an absolute prefix would spend the line on something the
+/// Paths are shown relative to the workspace: the bar's cwd cell already names
+/// where that is, and an absolute prefix would spend the line on something the
 /// human knows. The elision is [`Workspace::rel`]'s, the one rule for it — a
 /// second one here would disagree about a path outside the root, or about the
 /// separator a Windows path arrives with (refactor R17).
@@ -797,10 +797,12 @@ fn describe(
     // The model row is the id a request carries, **defanged**: an id an endpoint
     // chose (adopted from `/v1/models`, or restored from the session) can carry
     // a control sequence, and this line reaches a terminal. It is not
-    // [`Config::label`]: that is the facts line's whole `model @ endpoint`, and
-    // this dump already has an `endpoint` row of its own. The word for an unset
-    // model is the one the label uses, and the defanging is the same door
-    // (`mush_core::text::sanitize`) every terminal-bound string goes through.
+    // [`Config::label`]: that is the whole `model @ endpoint` label, and this
+    // dump already has an `endpoint` row of its own. The facts line asks for
+    // [`Config::model_label`] — the same model half — and this row uses the
+    // same door. The word for an unset model is the one the label uses, and
+    // the defanging is the same door (`mush_core::text::sanitize`) every
+    // terminal-bound string goes through.
     let model = if config.model.is_empty() {
         "no model".to_string()
     } else {
@@ -2212,8 +2214,8 @@ mod tests {
         };
         assert_eq!(field("endpoint"), "http://host:1");
         assert_eq!(field("provider"), "custom");
-        // The id itself, not the facts line's `model @ endpoint`: the endpoint
-        // is a row of its own two lines above.
+        // The id itself, not the `model @ endpoint` label: the endpoint is a row
+        // of its own two lines above.
         assert_eq!(field("model"), "deepseek-v4-pro");
         assert_eq!(field("window"), "64000 tokens (stated by the human)");
         assert_eq!(field("temperature"), "0.0", "0 is a value, not an absence");

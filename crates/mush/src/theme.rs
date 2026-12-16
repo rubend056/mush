@@ -24,6 +24,11 @@
 //! across Rust releases, and a workspace whose colour changed when mush was
 //! rebuilt would be the very confusion the hue exists to prevent.
 //!
+//! The facts line's host cell hashes the same palette with the same arithmetic
+//! ([`Theme::host`]): the hostname is the machine's, not the workspace's, so it
+//! wears its own stable hue in the terminal's resolved form while the accent
+//! stays the workspace's.
+//!
 //! `MUSH_THEME` overrules all of it: a hue by name, `256` to demand the
 //! indexed form even on a truecolor terminal, `off` for the fixed palette,
 //! `auto` for the unset spelling. A name mush does not know is a startup error
@@ -171,6 +176,11 @@ pub(crate) struct Theme {
     added: Color,
     /// The `−M` half of the same pair ([`REMOVED_RGB`]).
     removed: Color,
+    /// The terminal's resolved form: [`Form::Rgb`] on a truecolor terminal,
+    /// [`Form::Indexed`] otherwise (or under `MUSH_THEME=256`). The accent's
+    /// variant says the same when there is a hue, but `off` and [`Theme::default`]
+    /// have none, and the facts line's host hue still follows the form.
+    form: Form,
 }
 
 /// Where a [`Theme`]'s accent came from.
@@ -192,7 +202,7 @@ enum Origin {
 
 /// How a hue is painted: the terminal's own bytes, or the nearest entry of its
 /// 256-colour palette.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {
     Rgb,
     Indexed,
@@ -262,6 +272,7 @@ impl Default for Theme {
             origin: Origin::Fixed,
             added,
             removed,
+            form: Form::Rgb,
         }
     }
 }
@@ -309,13 +320,15 @@ impl Theme {
             // fixed under every setting, so they still follow the form the
             // terminal announced.
             Some("off") => {
-                let (added, removed) = delta_inks(form(env.truecolor()));
+                let form = form(env.truecolor());
+                let (added, removed) = delta_inks(form);
                 Self {
                     accent: Color::Cyan,
                     hue: None,
                     origin: Origin::Off,
                     added,
                     removed,
+                    form,
                 }
             }
             // The workspace chooses the hue, and the human the form.
@@ -332,10 +345,7 @@ impl Theme {
 
     /// A theme whose accent is `hue` in `form`.
     fn hued(hue: &'static Hue, form: Form, origin: Origin) -> Self {
-        let accent = match form {
-            Form::Rgb => Color::Rgb(hue.rgb.0, hue.rgb.1, hue.rgb.2),
-            Form::Indexed => Color::Indexed(nearest_256(hue.rgb)),
-        };
+        let accent = hue_color(hue, form);
         let (added, removed) = delta_inks(form);
         Self {
             accent,
@@ -343,7 +353,19 @@ impl Theme {
             origin,
             added,
             removed,
+            form,
         }
+    }
+
+    /// The ink the facts line's host cell wears: the hostname hashed into
+    /// [`HUES`] and painted in this terminal's resolved form — the same
+    /// [`Form`] mapping [`Theme::hued`] gives the accent.
+    ///
+    /// Separate from the accent because it names the *machine*, not the
+    /// workspace: two workspaces on one host wear one host hue, and two hosts
+    /// told apart at a glance keep their own on one workspace.
+    pub(crate) fn host(&self, hostname: &str) -> Color {
+        hue_color(host_hue(hostname), self.form)
     }
 
     /// The `--print-config` value for this theme: the hue, the form it will be
@@ -374,11 +396,34 @@ impl Theme {
     }
 }
 
+/// One hue in `form`: the terminal's own bytes, or the nearest entry of its
+/// 256-colour palette. The one mapping the accent and the host's hue share, so
+/// neither can ask a terminal for a form it did not announce.
+fn hue_color(hue: &Hue, form: Form) -> Color {
+    match form {
+        Form::Rgb => Color::Rgb(hue.rgb.0, hue.rgb.1, hue.rgb.2),
+        Form::Indexed => Color::Indexed(nearest_256(hue.rgb)),
+    }
+}
+
+/// The hue a byte string hashes to: `fnv1a_64` modulo the palette, the one
+/// indexing both the workspace path and the hostname read.
+fn hue_of_bytes(bytes: &[u8]) -> &'static Hue {
+    &HUES[(fnv1a_64(bytes) % HUES.len() as u64) as usize]
+}
+
+/// The hue the machine's hostname hashes to: the painted bytes as they are,
+/// with no filesystem in the way. A hostname has no second spelling to
+/// canonicalize, and the FNV-1a hash keeps the colour across rebuilds.
+fn host_hue(hostname: &str) -> &'static Hue {
+    hue_of_bytes(hostname.as_bytes())
+}
+
 /// The hue a workspace path hashes to: canonicalized when it resolves, as
 /// given when it does not.
 fn hue_of(root: &Path) -> &'static Hue {
     let path = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    &HUES[(fnv1a_64(path.as_os_str().as_encoded_bytes()) % HUES.len() as u64) as usize]
+    hue_of_bytes(path.as_os_str().as_encoded_bytes())
 }
 
 /// FNV-1a 64: the offset basis, then each byte XORed in and the product taken
@@ -559,6 +604,42 @@ mod tests {
             buckets.len(),
             HUES.len()
         );
+    }
+
+    /// The facts line's host cell wears a hue hashed from the hostname: the
+    /// same name is the same hue on every call and across a rebuild (FNV-1a,
+    /// not `DefaultHasher`), the workspace path does not enter it, and the form
+    /// follows the terminal — `Rgb` on truecolor, the nearest xterm-256 entry
+    /// otherwise, `MUSH_THEME=256` included.
+    #[test]
+    fn the_host_hashes_to_a_stable_hue_in_the_terminals_form() {
+        let hue = &HUES[(fnv1a_64(b"odin") % HUES.len() as u64) as usize];
+        assert!(std::ptr::eq(host_hue("odin"), hue));
+        assert!(std::ptr::eq(host_hue("odin"), host_hue("odin")));
+        let other = &HUES[(fnv1a_64(b"other-host") % HUES.len() as u64) as usize];
+        assert!(std::ptr::eq(host_hue("other-host"), other));
+
+        let truecolor = Theme::resolve(&truecolor(), &nowhere()).unwrap();
+        assert_eq!(
+            truecolor.host("odin"),
+            Color::Rgb(hue.rgb.0, hue.rgb.1, hue.rgb.2)
+        );
+        assert_eq!(truecolor.host("odin"), truecolor.host("odin"));
+
+        let indexed =
+            Theme::resolve(&text(None, None, Some("xterm-256color")), &nowhere()).unwrap();
+        assert_eq!(indexed.host("odin"), Color::Indexed(nearest_256(hue.rgb)));
+        // `off` has no accent hue, but the terminal's form still decides how
+        // the host's hue is painted; `256` demands the indexed form even where
+        // the terminal announced truecolor.
+        let off = Theme::resolve(&text(Some("off"), Some("truecolor"), None), &nowhere()).unwrap();
+        assert_eq!(
+            off.host("odin"),
+            Color::Rgb(hue.rgb.0, hue.rgb.1, hue.rgb.2)
+        );
+        let forced =
+            Theme::resolve(&text(Some("256"), Some("truecolor"), None), &nowhere()).unwrap();
+        assert_eq!(forced.host("odin"), Color::Indexed(nearest_256(hue.rgb)));
     }
 
     /// The names are what a human types in `MUSH_THEME=<name>`: lowercase

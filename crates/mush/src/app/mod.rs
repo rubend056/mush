@@ -30,10 +30,16 @@ pub use chat::{Chat, Pane, Rank, SelectRows};
 // non-test build.
 #[cfg(test)]
 pub use chat::Painted;
-pub use screen::{AgentRow, AgentsPane, BarPane, ChatPane, PickerPane, PlacePiece, Screen};
+pub use screen::{
+    AgentRow, AgentsPane, BarPane, ChatPane, FactInk, PickerPane, PlacePiece, Screen,
+};
 // The one rule that drops a cell whole when a line does not fit: the bar's
 // idle hint is built and cut in the painter, which takes it from here (PM2).
 pub(crate) use screen::elide;
+// The facts line's layout is named by the sample-frame fixtures and the
+// painter's tests; a frame itself reads `BarPane::facts` whole.
+#[cfg(test)]
+pub(crate) use screen::facts_layout;
 pub use settings::{ConfigCell, ConfigHandle, WindowSource};
 pub use tree::{AgentNode, AgentTree, Compacting, ConversationId, Existing, Landed, Phase, Spawn};
 
@@ -8231,9 +8237,9 @@ mod tests {
         );
     }
 
-    /// At the ubiquitous 80×24 the facts line carries the branch, the dirty
-    /// count and the delta. The bar needed 26 rows for its second line, so at 24
-    /// the doc's "always in view" was simply false (finding P12).
+    /// At the ubiquitous 80×24 the facts line carries the host, cwd, branch,
+    /// dirty count and delta. The bar needed 26 rows for its second line, so at
+    /// 24 the doc's "always in view" was simply false (finding P12).
     #[test]
     fn the_facts_line_survives_at_80x24() {
         let (mut app, _rx) = test_app("facts-24");
@@ -8253,6 +8259,76 @@ mod tests {
             facts.contains("main") && facts.contains("±3") && facts.contains("+12−4"),
             "the facts row is missing the repository: {facts}"
         );
+        assert!(
+            facts.starts_with(&format!(" {} │ ", crate::app::screen::hostname())),
+            "the facts row starts with the host and the cwd: {facts}"
+        );
+        assert!(!facts.contains('⌂'), "the home mark is gone: {facts}");
+    }
+
+    /// The facts line's colours reach a real painted frame: the host wears the
+    /// hue hashed from the hostname in the terminal's form, the cwd is bold
+    /// with no colour, and the branch and the right group keep the dim gray.
+    /// The right group is flush against the frame's last column.
+    #[test]
+    fn the_facts_line_paints_the_host_hue_and_the_bold_cwd() {
+        use ratatui::style::{Color, Modifier};
+
+        let (mut app, _rx) = test_app("facts-inks");
+        app.focus = Focus::Chat;
+        app.git = Some(git::RepoStatus {
+            branch: "main".to_string(),
+            dirty: 3,
+            stat: git::Stat {
+                files: 1,
+                added: 12,
+                removed: 3,
+            },
+        });
+        app.git_at = Some(Instant::now());
+        let env = crate::theme::EnvText {
+            theme: None,
+            colorterm: Some("truecolor".to_string()),
+            term: None,
+        };
+        let theme = crate::theme::Theme::resolve(&env, std::path::Path::new("/work")).unwrap();
+        let (width, height) = (160u16, 32u16);
+        let (_, buffer) = painted_with(&mut app, width, height, &theme);
+        let facts_y = height - 1;
+        let row: String = (0..width).map(|x| buffer[(x, facts_y)].symbol()).collect();
+        let text = row.trim_end();
+        assert_eq!(
+            unicode_width::UnicodeWidthStr::width(text),
+            width as usize,
+            "the right group ends on the last column: {text:?}"
+        );
+        assert!(!text.contains('⌂'), "{text}");
+        let host = crate::app::screen::hostname();
+        assert!(
+            text.starts_with(&format!(" {host} │ ")),
+            "the host and cwd lead the line: {text}"
+        );
+        let at = |needle: &str| {
+            let byte = text
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle:?} is painted: {text:?}"));
+            unicode_width::UnicodeWidthStr::width(&text[..byte]) as u16
+        };
+        let host_style = buffer[(at(&host), facts_y)].style();
+        assert_eq!(host_style.fg, Some(theme.host(&host)));
+        assert!(matches!(host_style.fg, Some(Color::Rgb(..))));
+        let cwd = app.ws.root_str();
+        let cwd_style = buffer[(at(&cwd), facts_y)].style();
+        assert!(
+            matches!(cwd_style.fg, None | Some(Color::Reset)),
+            "the cwd has no colour: {cwd_style:?}"
+        );
+        assert!(cwd_style.add_modifier.contains(Modifier::BOLD));
+        let branch_style = buffer[(at("main"), facts_y)].style();
+        assert_eq!(branch_style.fg, Some(Color::DarkGray));
+        assert!(!branch_style.add_modifier.contains(Modifier::BOLD));
+        let model_style = buffer[(at("test-model"), facts_y)].style();
+        assert_eq!(model_style.fg, Some(Color::DarkGray));
     }
 
     /// In compact mode the pane still owes the selected row a footer: the
@@ -11930,11 +12006,11 @@ mod tests {
         );
     }
 
-    /// PM1/IN5's second site: the bar's `⌂ <root>` cell is built from the
-    /// workspace path, which an outside hand wrote (`mkdir $'\e[2J'` is legal),
-    /// and the bar paints the facts whole. The cell is defanged at the same
-    /// boundary the bar's own word is (`App::set_status`), and the path still
-    /// reads: the escape goes, the words around it stay.
+    /// PM1/IN5's second site: the bar's cwd cell is built from the workspace
+    /// path, which an outside hand wrote (`mkdir $'\e[2J'` is legal), and the
+    /// bar paints the facts whole. The cell is defanged at the same boundary
+    /// the bar's own word is (`App::set_status`), and the path still reads: the
+    /// escape goes, the words around it stay.
     #[test]
     fn the_bar_paints_a_hostile_workspace_path_defanged() {
         let (mut app, _rx) = test_app(&format!("hostile-root-{HOSTILE}"));

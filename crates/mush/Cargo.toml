@@ -26,9 +26,10 @@ unicode-truncate.workspace = true
 # `event` is the hangup road's: `poll(2)` on the terminal, so a UI thread that
 # cannot be reached any other way can still be told its terminal is gone
 # (finding U16). `fs` is the lock's and `process` the machine's liveness test;
+# `system` is the facts line's hostname (`uname(2)`'s nodename), and
 # `IsTerminal` from std answers the isatty half of the watcher's choice, so no
 # termios feature is owed.
-rustix = { version = "1", features = ["event", "fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process", "system"] }
 # The signal road: a handler that only sets a flag the event loop reads, so a
 # killed mush ends through the same cleanup `Ctrl-Q` runs (finding E1). Not a
 # new crate in the build — crossterm already links `signal-hook` — and the road
