@@ -1,7 +1,7 @@
 //! The system prompts and the tool schemas.
 //!
 //! These things *are* the agent contract. They are kept deliberately small: a
-//! model only has to know how to read, write, search, edit, run and delegate —
+//! a model only has to know how to read, write, outline, edit, run and delegate —
 //! each schema owns its own call and nothing else, and mush handles the rest.
 //! Leaf agents (at `MAX_DEPTH`) simply don't receive `spawn_agent`, which is how
 //! deep chains stay bounded.
@@ -22,7 +22,7 @@ const RULES: &str = "\
 Rules:\n\
 - Work inside the workspace: paths are workspace-relative (\"src/main.rs\", not an absolute \
 path), and a command runs with its cwd at the workspace root.{isolation}\n\
-- `read_file`, `list_files` and `search` read; `write_file` creates or replaces a whole file; \
+- `read_file` and `list_files` read; `write_file` creates or replaces a whole file; \
 `edit_file` changes exact text in one. `run_command` is the shell, for everything else (git, \
 tests, builds).\n\
 - Prefer less: removing behaviour, lines and concepts beats adding them. Solve the problem in front of \
@@ -296,41 +296,20 @@ pub fn tool_schemas() -> Vec<Value> {
             }),
         ),
         tool(
-            ToolName::Search,
-            "Find a Rust regex in the workspace's text files: one `path:line: text` per match, \
-             each line matched on its own — so `^`/`$` anchor a line and `\\n` can never match. \
-             `context` (default 0) adds up to 10 lines either side of each match, like `rg -C`: \
-             context rows are `path-line- text`, so a match is told from its neighbours by the \
-             separator, and overlapping windows merge; a bigger ask is clamped to the 10, not \
-             refused. `(?i)` is how case-insensitive is said, and a metacharacter meant literally \
-             is escaped (`foo\\(bar\\)`). No lookaround or backreference, no `\\p{…}` classes, \
-             and `\\w`/`\\b` are ASCII-only; `(?i)`'s fold is too (`é` does not match `É`). \
-             Binary files are skipped.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string", "description": "The Rust regex to find; every line is matched on its own." },
-                    "path": { "type": "string", "description": "Directory or file to search. Default the root." },
-                    "context": { "type": "integer", "description": "Lines either side of each match, like `rg -C`. Default 0; clamped to 10." }
-                },
-                "required": ["pattern"]
-            }),
-        ),
-        tool(
             ToolName::Usages,
             "Find `symbol` used as a word in the workspace's text files, grouped by file with \
              the declaration-looking line first: one `  line  text` row per matching line. \
              Textual and best-effort — `held` in `beheld` is not a row, `self.held` is; no \
              identifier resolution, no scope, no call graph — so a comment or a string can be \
              a row and a miss is not proof the symbol is absent (the files the walk could \
-             not read are counted). No `path`: `search { pattern, path }` is the tool that \
-             narrows a file. And no word flag: the word is this call's own rule — \
-             alphanumerics and `_` — so `\\b` semantics are written `\\b`, ASCII-only as the \
-             search schema states.",
+             not read are counted). No `path`: the walk is the whole workspace, and a \
+             narrower question is `run_command`'s (`rg -n -w`). And no word flag: the word \
+             is this call's own rule — alphanumerics and `_` — so a caller who wants the \
+             regex boundary writes `\\b` into a `run_command` pattern.",
             json!({
                 "type": "object",
                 "properties": {
-                    "symbol": { "type": "string", "description": "The word to find, e.g. `Workspace` or `search_tool`." }
+                    "symbol": { "type": "string", "description": "The word to find, e.g. `Workspace` or `usages_tool`." }
                 },
                 "required": ["symbol"]
             }),
@@ -461,14 +440,13 @@ mod tests {
             .iter()
             .map(|schema| schema["function"]["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names.len(), 11);
+        assert_eq!(names.len(), 10);
         for kept in [
             "edit_file",
             "read_file",
             "outline",
             "write_file",
             "list_files",
-            "search",
             "usages",
             "run_command",
             "status",
@@ -513,50 +491,13 @@ mod tests {
         assert!(MACHINE.contains("output limit"), "{MACHINE}");
     }
 
-    /// The search schema says what the pattern is: a Rust regex, matched line
-    /// by line, with the engine's two differences and the escape rule named —
-    /// the old "literal string (no regex)" left a model free to write `a(1)`
-    /// meaning it literally and read the miss as "it is not there". There is
-    /// no `ignore_case` argument: `(?i)` is inside the pattern, and a flag the
-    /// code does not read is the schema/code drift `edit_file` had (H20 item
-    /// 3).
-    #[test]
-    fn the_search_schema_names_the_regex_and_its_limits() {
-        let search = tool_schemas()
-            .into_iter()
-            .find(|schema| schema["function"]["name"] == "search")
-            .expect("search has a schema");
-        let description = search["function"]["description"].as_str().unwrap();
-        assert!(description.contains("Rust regex"), "{description}");
-        assert!(description.contains("(?i)"), "{description}");
-        assert!(
-            description.contains("lookaround") && description.contains("backreference"),
-            "{description}"
-        );
-        assert!(description.contains(r"\p{"), "{description}");
-        assert!(description.contains("ASCII"), "{description}");
-        assert!(description.contains(r"foo\(bar\)"), "{description}");
-        assert!(
-            description.contains("fold is too"),
-            "the case fold's ASCII limit is stated where `\\w`/`\\b`'s is: {description}"
-        );
-        let properties = search["function"]["parameters"]["properties"]
-            .as_object()
-            .expect("the properties are an object");
-        assert!(properties.contains_key("pattern"), "{properties:?}");
-        assert!(
-            !properties.contains_key("ignore_case"),
-            "the flag is gone from the schema: {properties:?}"
-        );
-    }
-
-    /// `usages` takes the symbol and nothing else: no `path` — `search
-    /// { pattern, path }` is the call that narrows a file — and no word flag
-    /// anywhere, which the schema used to promise ("a word toggle") while none
-    /// existed. The word is the rule's own, alphanumerics and `_`; a caller who
-    /// wants a boundary writes `\b` into a `search` pattern and gets the
-    /// engine's ASCII rule, not this one — a letter outside ASCII is a word
-    /// character here, which `\bcafé\b` misses (`crate::tools`' argument).
+    /// `usages` takes the symbol and nothing else: no `path` — the walk is the
+    /// whole workspace and a narrower question is `run_command`'s — and no word
+    /// flag anywhere, which the schema used to promise ("a word toggle") while
+    /// none existed. The word is the rule's own, alphanumerics and `_`; a caller
+    /// who wants the regex boundary writes `\b` into a `run_command` pattern —
+    /// a letter outside ASCII is a word character here, which `\bcafé\b`
+    /// misses (`crate::tools`' argument).
     #[test]
     fn the_usages_schema_takes_one_argument_and_promises_no_word_toggle() {
         let usages = tool_schemas()
@@ -576,8 +517,8 @@ mod tests {
         let description = usages["function"]["description"].as_str().unwrap();
         assert!(!description.contains("word toggle"), "{description}");
         assert!(
-            description.contains("search { pattern, path }"),
-            "the call that narrows a file is named: {description}"
+            description.contains("`run_command`") && description.contains("`rg -n -w`"),
+            "the road that narrows a file is named: {description}"
         );
         assert!(
             description.contains("alphanumerics and `_`"),
@@ -585,47 +526,6 @@ mod tests {
         );
         // The code half: the rule keeps a word `\b` would miss.
         assert!(crate::usages::is_usage("café", "café"));
-    }
-
-    /// A search's `context` is how many lines either side of a match the answer
-    /// carries, and the schema states the three things a model must be able to
-    /// count on: the clamp's own number (a giant context is answered with the
-    /// ten that fit, not refused), the row shape that tells a neighbour from a
-    /// match, and the default that keeps the old answer. The figure is read
-    /// from [`crate::workspace::SEARCH_CONTEXT_MAX`] rather than repeated here,
-    /// because unlike a job's output limit this constant lives in the same
-    /// crate as the schema.
-    #[test]
-    fn the_search_schema_names_context_its_shape_and_its_clamp() {
-        use crate::workspace::SEARCH_CONTEXT_MAX;
-        let search = tool_schemas()
-            .into_iter()
-            .find(|schema| schema["function"]["name"] == "search")
-            .expect("search has a schema");
-        let description = search["function"]["description"].as_str().unwrap();
-        assert!(
-            description.contains(&format!("{SEARCH_CONTEXT_MAX} lines either side")),
-            "the clamp is stated with the constant's number: {description}"
-        );
-        assert!(description.contains("clamped"), "{description}");
-        assert!(
-            description.contains("path-line- text"),
-            "the context row's shape is spelled: {description}"
-        );
-        let properties = search["function"]["parameters"]["properties"]
-            .as_object()
-            .expect("the properties are an object");
-        let context = &properties["context"];
-        assert_eq!(context["type"], "integer");
-        let context_description = context["description"].as_str().unwrap();
-        assert!(
-            context_description.contains("Default 0"),
-            "{context_description}"
-        );
-        assert!(
-            context_description.contains(&SEARCH_CONTEXT_MAX.to_string()),
-            "the property carries the clamp too: {context_description}"
-        );
     }
 
     /// The root's schemas must fit the tokens `Config::history_budget`

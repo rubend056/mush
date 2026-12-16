@@ -85,8 +85,8 @@
 //!
 //! **The ask is spans by role, and the shell's own line.** The mark is the
 //! row's one bright thing and the call's named target keeps the ask's own
-//! colour — a path, a pattern, a command's program *per stage* — while what
-//! *qualifies* the target goes dim: a read's window, a search's `in crates`, a
+//! colour — a path, a symbol, a command's program *per stage* — while what
+//! *qualifies* the target goes dim: a read's window, a
 //! command's arguments and its `· background`, a control's
 //! quoted words. A command is read at its own operators: the program of every
 //! `|`, `;`, `&&` and `||` stage is a target and the rest of the stage is a
@@ -494,7 +494,7 @@ fn clause_row(grid: Grid, clause: &str, tone: Tone) -> Line<'static> {
 /// One piece of an ask, and the role it is painted in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Role {
-    /// The call's named target — a path, a pattern, a program: what the call is
+    /// The call's named target — a path, a symbol, a program: what the call is
     /// *about*, painted in the ask's own colour.
     Named,
     /// What qualifies it — a window, `in crates`, a command's arguments, the
@@ -725,9 +725,9 @@ fn ask_pieces(call: &ToolCall, facts: &CallFacts, mark: &str) -> Ask {
 /// The per-tool reading of an ask's roles. The tools that take no arguments
 /// (`status`, and a bare `wait`) have an empty ask and no piece after the mark.
 ///
-/// A target is what the call is *about*: a path, a pattern, a program, the id a
+/// A target is what the call is *about*: a path, a symbol, a program, the id a
 /// spawn was given. Everything the call reads the target *through* — a window,
-/// where a search looked, a command's arguments, the flags it ran under, the
+/// a command's arguments, the flags it ran under, the
 /// words a control carries — is a qualifier and dim.
 fn ask_roles(tool: ToolName, ask: &str) -> Vec<Piece> {
     if ask.is_empty() {
@@ -738,15 +738,6 @@ fn ask_roles(tool: ToolName, ask: &str) -> Vec<Piece> {
         // is a target it ran, that program's arguments qualify it, and the
         // operator that ends a stage is the [`Role::Seam`] a row may end at.
         ToolName::RunCommand => stages(ask),
-        // A search's pattern is what was looked for; where it looked
-        // (`in crates`) is the qualifier.
-        ToolName::Search => match ask.find("\" in ") {
-            Some(at) => vec![
-                (ask[..at + 1].to_string(), Role::Named),
-                (ask[at + 1..].to_string(), Role::Qualifier),
-            ],
-            None => vec![(ask.to_string(), Role::Named)],
-        },
         // A read's window is the one thing that qualifies the file it names.
         ToolName::ReadFile => match ask.rsplit_once(' ') {
             Some((head, tail)) if is_window(tail) => vec![
@@ -2829,7 +2820,7 @@ mod tests {
 
     /// The ask's roles: a command's program is bright and its arguments dim —
     /// per stage, and per stage of a chain as well as of a pipeline — a read's
-    /// window is dim, a search's `in …` and the case it ran under are dim, a
+    /// window is dim, a
     /// control's quoted words are dim, and the marker is dim. The pieces always
     /// join back into the ask exactly, because the roles are a reading of the
     /// ask and never a rewrite of it.
@@ -2896,16 +2887,6 @@ mod tests {
                 ]
             ),
             "the mark is the read's own, whatever glyph the caller hands in"
-        );
-        assert_eq!(
-            roles("search", "⌕ ", "\"column_widths\" in crates"),
-            (
-                vec![("⌕ ".to_string(), Role::Named)],
-                vec![
-                    ("\"column_widths\"".to_string(), Role::Named),
-                    (" in crates".to_string(), Role::Qualifier),
-                ]
-            )
         );
         assert_eq!(
             roles("control", "⇄ ", "#4 message \"one more line\""),

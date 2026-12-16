@@ -13,7 +13,7 @@ use crate::text;
 
 /// Every tool the model may call.
 ///
-/// Twelve, and the count has a history worth keeping. Six of them were a *cut*:
+/// Eleven, and the count has a history worth keeping. Six of them were a *cut*:
 /// `list_files`, `read_file` and `write_file` went, because the shell lists,
 /// reads and writes a workspace better than a bespoke tool could — `rg`, `sed
 /// -n '1,200p'`, `ls -la`, `mkdir -p && cat > f` — and `edit_file` stayed for
@@ -22,21 +22,18 @@ use crate::text;
 /// refuses *every* `run_command` while another agent holds it, so "the shell can
 /// do it" is false exactly when an agent is blind; and the shell cannot carry
 /// bytes that are not text, so an image had no road at all. `list_files`,
-/// `read_file` and `write_file` work beside a lock and take an image;
-/// `search` is the same argument for finding a line. `outline` is the shell's
-/// other missing road: no shell command sketches a file's shape in one result,
-/// and the window a model spends finding it is the window it wanted for
-/// something else. `usages` is the newest and the narrowest: "who uses this?"
-/// is the question a model asks before a rename or a signature change, and
-/// `search` answers it only if the model remembers to write the boundary —
-/// `\b` is spellable now, but it is ASCII and `regex-lite` has no `\p{…}`, so
-/// the rule's own word — Rust's identifier, `café` and all — cannot be bounded
-/// (`café` is a row the rule keeps and `\bcafé\b` misses), `\b` cannot write
-/// the boundary of a needle that is not a word (a `-`, a hit between spaces),
-/// and the readings the rule settled once (`_` in the word, `$` and `#` out of
-/// it) are the model's to write per query. The answer a model reaches for is
-/// the substring, whose `held` inside `beheld` is exactly the false lead the
-/// word rule refuses ([`crate::usages`], which argues the rule).
+/// `read_file` and `write_file` work beside a lock and take an image.
+/// `outline` is the shell's other missing road: no shell command sketches a
+/// file's shape in one result, and the window a model spends finding it is the
+/// window it wanted for something else. `usages` is the newest and the
+/// narrowest: "who uses this?" is the question a model asks before a rename or
+/// a signature change, and `rg` answers it only if the model remembers to write
+/// the boundary — `\b` cannot write the boundary of a needle that is not a
+/// word (a `-`, a hit between spaces), and the readings the rule settled once
+/// (`_` in the word, `$` and `#` out of it) are the model's to write per query.
+/// The answer a model reaches for is the substring, whose `held` inside
+/// `beheld` is exactly the false lead the word rule refuses
+/// ([`crate::usages`], which argues the rule).
 ///
 /// The schemas, the dispatcher and the prompt all name tools through this enum,
 /// so adding a tool is a compile error in every place that has to know about it
@@ -48,7 +45,6 @@ pub enum ToolName {
     Outline,
     WriteFile,
     ListFiles,
-    Search,
     Usages,
     RunCommand,
     SpawnAgent,
@@ -61,13 +57,12 @@ impl ToolName {
     /// Every tool, in schema order: the file work first, then the shell, then
     /// what an agent manages. `prompt::tool_schemas` is tested against this
     /// list, so a schema and its executor cannot drift.
-    pub const ALL: [ToolName; 12] = [
+    pub const ALL: [ToolName; 11] = [
         ToolName::EditFile,
         ToolName::ReadFile,
         ToolName::Outline,
         ToolName::WriteFile,
         ToolName::ListFiles,
-        ToolName::Search,
         ToolName::Usages,
         ToolName::RunCommand,
         ToolName::SpawnAgent,
@@ -90,7 +85,6 @@ impl ToolName {
             ToolName::Outline => "outline",
             ToolName::WriteFile => "write_file",
             ToolName::ListFiles => "list_files",
-            ToolName::Search => "search",
             ToolName::Usages => "usages",
             ToolName::RunCommand => "run_command",
             ToolName::SpawnAgent => "spawn_agent",
@@ -130,7 +124,7 @@ const fn names<const N: usize>(tools: [ToolName; N]) -> [&'static str; N] {
 
 /// Every tool name, in schema order. Derived from [`ToolName::ALL`], so the two
 /// cannot disagree.
-pub const TOOL_NAMES: [&str; 12] = names(ToolName::ALL);
+pub const TOOL_NAMES: [&str; 11] = names(ToolName::ALL);
 
 /// The names of the delegation-only tools.
 pub const ORCHESTRATION_TOOLS: [&str; 1] = names(ToolName::ORCHESTRATION);
@@ -508,10 +502,10 @@ mod tests {
     }
 
     /// One name per variant, and parsing it back gives the same tool: the
-    /// schema table and the dispatcher are two views of one list. Ten names —
-    /// the three the six-tool cut deleted are back (a held machine lock and
-    /// images are two roads the shell cannot serve), and `search` came with
-    /// them.
+    /// schema table and the dispatcher are two views of one list. Eleven names
+    /// — the three the six-tool cut deleted are back (a held machine lock and
+    /// images are two roads the shell cannot serve), plus `outline` and
+    /// `usages`.
     #[test]
     fn every_tool_name_round_trips() {
         for tool in ToolName::ALL {
@@ -522,7 +516,6 @@ mod tests {
         assert_eq!(ToolName::parse("read_file"), Some(ToolName::ReadFile));
         assert_eq!(ToolName::parse("write_file"), Some(ToolName::WriteFile));
         assert_eq!(ToolName::parse("list_files"), Some(ToolName::ListFiles));
-        assert_eq!(ToolName::parse("search"), Some(ToolName::Search));
         assert_eq!(ToolName::parse("usages"), Some(ToolName::Usages));
         assert_eq!(ToolName::parse("wait"), Some(ToolName::Wait));
         assert_eq!(ToolName::parse("nonsense"), None);
@@ -543,7 +536,7 @@ mod tests {
         // The names derive from the enum, in the same order.
         let all: Vec<&str> = ToolName::ALL.iter().map(|t| t.as_str()).collect();
         assert_eq!(all, TOOL_NAMES.to_vec());
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 11);
         let orchestration: Vec<&str> = ToolName::ORCHESTRATION.iter().map(|t| t.as_str()).collect();
         assert_eq!(orchestration, ORCHESTRATION_TOOLS.to_vec());
         // Only delegation bounds a tree. `status`, `control` and `wait` are how

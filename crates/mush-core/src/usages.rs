@@ -67,10 +67,9 @@
 //! [`crate::outline::ROW_WIDTH`] with `…` where it was cut, and never cut
 //! through the word that makes a declaration-looking line one
 //! ([`crate::outline::row_text`], reused for that property). Rows are the
-//! reader's lines ([`str::lines`]) and not [`crate::text::file_lines`]'s: a row
-//! is a *location*, and the number is the anchor — `read_file {offset}` shows
-//! the bytes, `\r` of a CRLF ending and all — where a search's match line is
-//! shown to be copied (`search` takes the bytes for that reason). A line longer
+//! reader's lines ([`str::lines`]): a row is a *location*, and the number is
+//! the anchor — `read_file {offset}` shows the bytes, `\r` of a CRLF ending
+//! and all. A line longer
 //! than the width is cut for the same reason an outline row is: one minified
 //! file must not spend the answer. The cut is a *prefix*, so a mention past the
 //! width is a row whose text does not reach its own word: the row's claim is its
@@ -133,26 +132,25 @@ impl FileUsages {
 /// What a `usages` walk found: one group per file that mentions the symbol, and
 /// what the walk could not read.
 ///
-/// The three counters are [`crate::workspace::Matches`]'s own, for the same
-/// reason [`crate::workspace::Workspace::search`] carries them: a model reads a
-/// miss as "the symbol is not there", so a walk that skipped a file, or could
-/// not name one, counts it instead of answering a false negative. `scanned` is
-/// the other half — the files whose bytes *were* read — so a miss can say what
-/// it did look at.
+/// The three counters are the walk's own honesty: a model reads a miss as "the
+/// symbol is not there", so a walk that skipped a file, or could not name one,
+/// counts it instead of answering a false negative. `scanned` is the other
+/// half — the files whose bytes *were* read — so a miss can say what it did
+/// look at.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usages {
     pub groups: Vec<FileUsages>,
-    /// Files whose bytes were read and searched — hits or no hits.
+    /// Files whose bytes were read and walked — hits or no hits.
     pub scanned: usize,
     /// The row cap cut the walk: at least one further row exists beyond the
     /// rows here (the walk stops at the first row it cannot keep).
     pub more: bool,
     /// Files the walk never opened: binary (a NUL byte), or past
-    /// [`crate::workspace::SEARCH_FILE_CAP`].
+    /// [`crate::workspace::WALK_FILE_CAP`].
     pub skipped: usize,
     /// Files whose name cannot travel on the model's road
     /// (`Workspace::name_for_model`): a row under such a name would be a dead
-    /// end, so the file is counted and not searched.
+    /// end, so the file is counted and not walked.
     pub unnamed: usize,
 }
 
@@ -309,7 +307,7 @@ mod tests {
 
     /// The rule, line by line: the boundary cases matter as much as the hits —
     /// a rule that matched every substring would answer "who uses this?" with
-    /// every line holding the letters, which is what `search` already does.
+    /// every line holding the letters, which a substring search already does.
     #[test]
     fn the_rule_reads_a_word_and_refuses_a_substring() {
         for line in [
@@ -449,8 +447,8 @@ mod tests {
     /// A row is the *reader's* line, and the reader's line holds neither the
     /// BOM that signs a file nor the `\r` of a CRLF ending: the signature is
     /// not the first line's first character, and an ending is not a line's
-    /// text. Both are still the file's bytes, and `search` and `read_file` are
-    /// the roads that hand those over.
+    /// text. Both are still the file's bytes, and `read_file` is the road that
+    /// hands those over.
     #[test]
     fn a_leading_bom_and_a_crlf_ending_are_not_a_rows_text() {
         let found = rows("held", "\u{feff}fn held() {}\r\nlet a = held;\r\n");

@@ -183,8 +183,8 @@ use crate::workspace::{truncate_for_model, CRLF_NOTE};
 /// `pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root:
 /// &Path) -> CallFacts {` fits, and the rows of a long file stay scannable.
 /// Bytes, not columns, like every other model road's cut
-/// ([`crate::workspace::truncate_for_model`], `match_line` of `search`): a
-/// result is data, and a column is a pane's unit.
+/// ([`crate::workspace::truncate_for_model`]): a result is data, and a column
+/// is a pane's unit.
 pub const ROW_WIDTH: usize = 100;
 
 /// The sentence every header carries: the tool's own confession, in the same
@@ -515,7 +515,7 @@ struct Scan {
 /// is what the header claims. What the walk does not build is what it does not
 /// keep, and the room bounds the built rows — the file's own size never enters
 /// the answer's memory (finding IN9's trade, the same one `list_files` and the
-/// search walk refuse between files).
+/// usages walk refuse between files).
 ///
 /// `row_text` is the rule's own reader for a row's own text, and it allocates;
 /// it is asked only for the rows the answer keeps, so the allocations the walk

@@ -175,8 +175,6 @@ impl Symbols {
             // trigram for heaven) it wore first and is East-Asian-Wide like
             // `outline`'s `☷` — the same test is the pin.
             ToolName::ListFiles => ("▦ ", "L "),
-            // Misc Technical: the one to eyeball, which is what `/glyphs` is for.
-            ToolName::Search => ("⌕ ", "? "),
             // Arrows: the same block `↳` comes from, and the shape the answer
             // has — an arrow rising from the definition to whoever named it.
             // The ascii rung takes the letter its own name starts with.
@@ -203,7 +201,7 @@ impl Symbols {
 
     /// The mark a row wears while the agent works in a checkout of its own:
     /// `⎇`, the branch glyph git's own prompts use (U+2387, Miscellaneous
-    /// Technical, the block `⌕` already comes from), and `b` — the word, in
+    /// Technical), and `b` — the word, in
     /// seven bits — on the ascii rung.
     ///
     /// Pane furniture like [`Self::REMOVED`], and not a row of [`Self::mark`]'s
@@ -378,11 +376,6 @@ fn sample(tool: ToolName) -> Sample {
         ToolName::WriteFile => ("src/lex.rs", Some("41L → 3L"), Some((None, Some("1.4KB")))),
         ToolName::EditFile => ("src/lex.rs", Some("3 hunks"), Some((None, Some("1.2KB")))),
         ToolName::ListFiles => ("src", None, Some((Some("12 files"), Some("812B")))),
-        ToolName::Search => (
-            "\"markdown_rows\" in crates",
-            None,
-            Some((Some("7 hits"), Some("2.1KB"))),
-        ),
         ToolName::Usages => (
             "\"Workspace\"",
             Some("12 hits in 4 files"),

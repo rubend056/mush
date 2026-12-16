@@ -36,16 +36,16 @@ spec: the spec is the doc comments beside the code, written as the reason, and
 - Workspace-first: `mush [DIR]`, or just `mush` in the folder you are in.
 - An **agent is built in**: it talks to any OpenAI-compatible endpoint (the
   built-in default is `http://rubendpc:8078`) and works the workspace through
-  twelve tools: `edit_file` changes exact text, `read_file` reads a line window
+  eleven tools: `edit_file` changes exact text, `read_file` reads a line window
   (and is the one road an image travels by), `outline` sketches a file's
-  declarations, `write_file` replaces whole files, `list_files` and `search` map
-  and grep the tree, `usages` answers who mentions a symbol, `run_command` is the
-  shell, `spawn_agent` delegates, and `status`, `control` and `wait` manage what
-  it started — a long command becomes a **job** the agent can check on later
-  (§3).
+  declarations, `write_file` replaces whole files, `list_files` maps the tree,
+  `usages` answers who mentions a symbol, `run_command` is the shell (and the
+  text-search road: `rg`), `spawn_agent` delegates, and `status`, `control` and
+  `wait` manage what it started — a long command becomes a **job** the agent
+  can check on later (§3).
 - mush holds **no file state**: agents read and write files directly, and the UI
   shows their tree, their transcripts, and the git facts.
-- The agent's system prompt and the twelve schemas are
+- The agent's system prompt and the eleven schemas are
   `crates/mush-core/src/prompt.rs` (`RULES`, `DELEGATION`, `MACHINE`,
   `ROOT_ROLE`) and `crates/mush-core/src/tools.rs` (`TOOL_NAMES`).
 - Everything mush writes lives in `<DIR>/.mush/`, which **git-ignores itself**.
@@ -131,7 +131,7 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   of `sh -c` — so it guards an honest mistake, not a jail. A *data* road checks a
   name for a different reason: a name it cannot hand back as itself — bytes that
   are not UTF-8, a line break, ends the tools' own trim would move — is left out
-  of a listing or a search and counted instead, because a path the model cannot
+  of a listing or a usages answer and counted instead, because a path the model cannot
   pass back to `read_file` is a dead end. "Never touch paths outside the
   workspace." is the isolated child's rule alone: its workspace is its own
   worktree, so reaching outside would mean the parent checkout or a sibling
@@ -143,7 +143,7 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
 - **Edits are exact.** `edit_file` refuses if an `old_string` is missing or
   appears more than once, so an edit can never hit the wrong occurrence.
 - **Every big-text result is capped; inputs are not.** One cap bounds every
-  result — a command's output, a file read, a listing, a search — and each
+  result — a command's output, a file read, a listing, a usages answer — and each
   capped result says so and says the way past it: a result whose head is kept
   ends with `[mush: output truncated at {cap} bytes — rerun it narrower (rg,
   head, a smaller path) to see the rest]`, and a result whose *end* matters keeps
@@ -151,10 +151,10 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   shown) — rerun it narrower to see the rest]`. A read has its own window and
   says so too (`[mush: lines 1–200 of 900 — read on with offset=201]`, or
   `— end of file`). A `read_file` of a file past 32 MB is refused (a window
-  cannot get past it — the file is opened whole first), and a `search` past 2 MB
-  *in one file* skips it and counts it, so a "no match" that skipped a file says
-  how many and names `run_command` as the road — `usages` walks the same tree
-  with the same skips and says them the same way. An image past its cap is refused
+  cannot get past it — the file is opened whole first), and a walk skips a
+  file past 2 MB *in one file* and counts it, so a "no match" that skipped a
+  file says how many and names `run_command` as the road — `usages` walks the
+  tree that way and says it the same way. An image past its cap is refused
   with a downscale as the road, and an image the run's model is not documented to
   see is refused *before* it is sent, so a request that cannot be read never
   costs a turn. Edits always work on the complete file — a file whose bytes are
@@ -166,7 +166,7 @@ an agent event — becomes a `Msg`, and one thread applies it to `App` (§6).
   the window line or the byte ceiling's — with the bytes already on disk. The
   caps' sizes follow the window:
   `Config::cmd_cap()` (`crates/mush-core/src/config.rs`), the `CMD_CAP`
-  (`crates/mush-core/src/lib.rs`) and the `READ_FILE_CAP` / `SEARCH_FILE_CAP` /
+  (`crates/mush-core/src/lib.rs`) and the `READ_FILE_CAP` / `WALK_FILE_CAP` /
   `IMAGE_FILE_CAP` constants (`crates/mush-core/src/workspace.rs`).
 - **Bounded loops.** A run ends when the model stops calling tools; a *loop* —
   the same tool batch five rounds over with nothing changed in between — ends it
@@ -200,7 +200,7 @@ request of every turn.
 
 ### Tools
 
-Twelve tools, in schema order — seven for the workspace's files, the shell, the
+Eleven tools, in schema order — six for the workspace's files, the shell, the
 delegation tool, and three that manage what an agent started:
 
 | Tool | Arguments | What it does |
@@ -210,8 +210,7 @@ delegation tool, and three that manage what an agent started:
 | `outline` | `path` | the definitions in one file, one row per declaration — `line  <that line, cut to a width>` — so a file's shape costs a screen instead of a window; textual and best-effort across the languages a source file is likely to be written in (Rust, Go, Python, JavaScript and TypeScript, C and C++, C#, Java, Swift, Kotlin, Ruby, PHP, Scala, Haskell, SQL, and the rest — it is not a compiler: macro-generated items are invisible, and a Java method whose return type is not `void`, a C `int main(void)`, a shell `build() {` and a Makefile `build:` are misses), and each row is the anchor `read_file {offset}` and `edit_file {old_string}` are built from; a file with no definitions answers with a sentence, never a refusal |
 | `write_file` | `path`, `content` | create or replace a whole file, parent directories included; the answer is one line naming what it replaced; the workspace root itself is refused |
 | `list_files` | `path?` | the files under a path, one per line in the walk's own order (the cap ends the walk, so there is no global sort); build and VCS directories are skipped, as is `.mush` — mush's own state, session and pastes and the isolated children's checkouts among it, so a listing is the work and not the bookkeeping (a path under it is still opened by name, and a listing asked for `.mush` still descends into it); capped at `LIST_LIMIT` names with the way past it |
-| `search` | `pattern`, `path?`, `context?` | a Rust regex (`regex-lite`) matched against each line — so `^`/`$` anchor a line and a `\n` in the pattern never matches — one `path:line: text` per match; `context` (default 0) adds up to ten lines either side of each match, like `rg -C` — the neighbours are `path-line- text` rows, overlapping windows merge into one run, a window stops at the file's first and last line, and a bigger ask is clamped to the ten that fit, not refused — and the cap counts rows, so `more` still means one row was left; `(?i)` is how case-insensitive is said and a metacharacter meant literally is escaped (`foo\(bar\)`); no lookaround or backreference, no `\p{…}` classes, `\w`/`\b` are ASCII-only, and `(?i)`'s fold is too (`é` does not match `É`); binary and huge files skipped |
-| `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — `search { pattern, path }` is the tool that narrows a file — and no word toggle exists anywhere: the word is the rule above, and `\b` semantics are written `\b`, ASCII-only as the `search` row states |
+| `usages` | `symbol` | who mentions a symbol as a *word* — alphanumerics and `_` are the word characters, so `held` in `beheld` is not a row — grouped by file, each group's header counting its hits and naming the declaration-looking line (the outline rule's) first; textual and best-effort, with no identifier resolution, no scope and no call graph (a `.` or `::` does not split a needle, so `method` hits `self.method()` and `Type::method`; a comment or a string can be a row), and a miss says how many files were read and counts the ones it could not open, so it never reads as "the symbol is not here"; `path` is deliberately absent — the walk is the whole workspace, and a narrower question is `run_command`'s (`rg -n -w`) — and no word toggle exists anywhere: the word is the rule above |
 | `run_command` | `command`, `detach?`, `exclusive?` | a shell in the workspace root, own process group, started at `nice` 10 (§5.6); 120 s timeout, output capped to fit the window, cancellable; a command that writes past the output limit is killed and its result says so; `detach` starts a job at once, `exclusive` takes the machine lock (§5.6) |
 | `spawn_agent` | `brief`, `title?`, `base?` | a new agent with its own transcript; `title` names its row, and `base` forks a worktree on `mush/<id>` for it (§5.5) |
 | `status` | — | your children and your jobs in one listing: each child's state and branch, each job's state, age and command; `✉` marks a result you have not read; a listing, not a delivery — `wait` hands results over |
@@ -219,7 +218,7 @@ delegation tool, and three that manage what an agent started:
 | `wait` | `on?` | blocks until every child and every job you own has finished, then one digest; returns at once when there is nothing to wait for; a subagent also waits out another agent's machine lock, gives up after 10 minutes, and a message to it ends the wait early; `on` narrows it to one thing, named as `status` prints it — the rest keeps running, but any result you have not read ends the wait too |
 
 The `spawn_agent` row is omitted from a leaf agent's schema, which is what bounds
-the tree, so a root has twelve tools and a leaf eleven; the `status`, `control` and
+the tree, so a root has eleven tools and a leaf ten; the `status`, `control` and
 `wait` rows are not omitted, because they manage the *jobs* a leaf may run in the
 background while it edits. `mush_core::tools::TOOL_NAMES` is the single list of
 names, and a test asserts the schemas match it; the depth and fan-out bounds are
@@ -683,8 +682,8 @@ first clause is the one that matters), and the ask is cut or wrapped by its own
 rule — the paragraphs below.
 
 The ask is built from the call's own arguments — a path shown relative to the
-workspace, a read's window (`text.rs 1408→1530`), a search's pattern and where
-it looked, a command's leading `cd <dir> &&` (below) and its trailing output
+workspace, a read's window (`text.rs 1408→1530`), a command's leading `cd <dir> &&`
+(below) and its trailing output
 shaping (`2>&1`, `2>/dev/null`, `| cat`, `| head -N`, `| tail -N`) stripped,
 because what the shaping cost is already in the payload's line count. A `wait`
 names the one target it waited on (`⧗ #2`, `⧗ c3`) and a bare `⧗` waits on
@@ -692,9 +691,9 @@ everything; a `spawn_agent` reads as the child's `title` where it was given one
 and as the brief's first line where it was not (`↳ table layout fixes`); a
 command that ran detached or exclusively says so, dim, after its ask
 (`❯ cargo test · background`). The mark is the row's one bright thing and the
-call's named target keeps the ask's colour — a path, a pattern, a command's
+call's named target keeps the ask's colour — a path, a symbol, a command's
 program per stage — while what *qualifies* it goes dim: a read's window, a
-search's `in crates`, a command's arguments, those flags. A call
+command's arguments, those flags. A call
 whose arguments as sent are 300 bytes or more wears their size after the ask,
 dim and parenthesised — `❯ python3 - <<'PY' (3KB)` — and the marker is reserved
 **before** the ask is cut, so a long command's own size is never eaten by the
@@ -772,7 +771,7 @@ off the same clock the tree's own activity row reads.
 
 In the unfolded view the facts the verdict and the measure do not carry are
 painted under the call's header, dim, at the two columns the header's mark
-stands in — a read's `of 9000L`, the files a search hit, a usages answer's
+stands in — a read's `of 9000L`, a usages answer's
 `declaration at src/a.rs:12`, a command's `stderr
 2L`, a spawn's `mush/188 · .mush/wt/188`, the text a writer's ask carries
 (above) — and a result's payload is painted at
@@ -787,8 +786,7 @@ as one dense list. mush's own report of a spawned child is not painted under its
 call at all: the row already says `#185 on mush/185` and the detail row names the
 worktree, so a spawned child is one row. A read's payload wears its file's own
 line numbers where the call named a
-window — `1408: pub const IMAGE_FILE_CAP: …`, the same `<n>: ` shape `search`
-prints — and no numbers where the payload is not the file's lines: an unbounded
+window — `1408: pub const IMAGE_FILE_CAP: …` — and no numbers where the payload is not the file's lines: an unbounded
 read, an outline's answer, a picture's label and a failure have no first line to
 count from, and a number that might be wrong is worse than none — the same
 reason the trailer mush appends (`[mush: lines 1408–1530 of 9000 — read on with
@@ -807,12 +805,12 @@ stay in both states,
 because a hidden failure would be a lie about what happened: a failed result's
 own `! error: …` row and a `#1 failed: …` report.
 
-Each tool's call wears one glyph *instead of* its name — `▤ src/a.rs 5→7`, `❯
-cargo test`, `⌕ "held" crates`, `⤴ "held"`, `↳ #2 on mush/2`, `⧗` — so the row reads as the
+Each tool's call wears one glyph *instead of* its name — `▤ src/a.rs 5→7`, `↥
+"held"`, `❯ cargo test`, `↳ #2 on mush/2`, `⧗` — so the row reads as the
 mark and the ask it made, and a result's payload
 stands at that mark's own width, so a call and its output read as one block.
 The table is the tool's: `read_file ▤`, `write_file ✎`, `edit_file ±`,
-`list_files ▦`, `search ⌕`, `usages ↥`, `run_command ❯`, `spawn_agent ↳`, `status ◐`,
+`list_files ▦`, `usages ↥`, `run_command ❯`, `spawn_agent ↳`, `status ◐`,
 `control ⇄`, `wait ⧗`, `outline ≣`, and `⚙` for a name no tool answers to (the
 model can invent one); each mark is one glyph and one space, and every glyph is
 one column to the terminal as well as to the layout. No mark is an
@@ -826,7 +824,7 @@ answers to keeps the generic mark *and* its own name — `⚙ frobnicate x` —
 because `⚙` alone would say nothing about a call mush has never heard of. A
 terminal whose
 encoding cannot be shown to carry UTF-8 gets the **ascii rung** instead: `R`,
-`W`, `E`, `L`, `?`, `U`, `$`, `+`, `S`, `!`, `.`, `O`, and `#` for an invented name, one
+`W`, `E`, `L`, `U`, `$`, `+`, `S`, `!`, `.`, `O`, and `#` for an invented name, one
 seven-bit mark per tool, so a font or a locale that mangles `⧗` still shows
 something for the wait. The rung is the locale's answer — the first non-empty
 of `LC_ALL`, `LC_CTYPE`, `LANG`, with `utf-8`/`utf8` anywhere in it (case-blind)
@@ -993,7 +991,7 @@ the title's `N waiting` counts the agents at rest with work out. Tool calls are
 mark, from the glyph table in §4, stands in for its name, and only a name no
 tool answers to still spells one — `⚙ name args` (never raw JSON, the tools that
 steer a run included: `⇄ #4 message "…"`). The transcript paints a call as its
-digest row — the ask the call really made (a read's window, a search's pattern,
+digest row — the ask the call really made (a read's window,
 a command without its redundant `cd` or its output-shaping tail, a wait's one
 target) and, in the pane's own outcome column, what came back: the **verdict**
 at the arrow and the **measure** — what the payload counts and weighs, in the
@@ -1398,8 +1396,9 @@ detached exclusive job holds the lock for its whole life. The lock coordinates
 *agents*; it cannot see the human's own build or an unrelated process, so it is
 “agents do not fight each other”, not isolation. It is a lock on `run_command`
 and nothing else: the file tools take no lock, so `read_file`, `list_files`,
-`search`, `usages`, `outline`, `write_file` and `edit_file` all work beside a
-held one. The root is
+`usages`, `outline`, `write_file` and `edit_file` all work beside a
+held one. Text search has no tool of its own: `rg` runs through `run_command`,
+which the lock refuses. The root is
 exempt from a lock it did not take — it commands beside a held one and is *told*
 it did (`beside_note`) — because being blind for the duration of a child's
 benchmark cost the orchestrator its only lever; its own *exclusive* claim is
@@ -1526,7 +1525,6 @@ wrapping) is where the tests live.
 | `rustls`, `webpki-roots` | TLS for hosted https endpoints (DeepSeek); the client stays hand-rolled |
 | `rustix` | `flock(2)` for the one-mush-per-workspace lock, and the process-group kill that ends a command's group; the workspace forbids `unsafe`, so the syscalls come through its safe wrappers rather than a hand-written `extern "C"` (already in the tree under tempfile and rustls) |
 | `signal-hook` | one handler per ending signal that only sets a flag the event loop reads, so a killed mush takes the same clean-quit road `Ctrl-Q` does (already linked by crossterm) |
-| `regex-lite` | `search`'s Rust-flavoured regex; the zero-dependency sibling of `regex`, measured at +99 KB of release binary and +0.5 s of build against +1.5 MB and +16.5 s |
 | `mush-core` | the workspace's own core crate — pure domain, no UI (this repository, a path dependency) |
 
 Not used, on purpose: `tokio`, `reqwest`, `clap`, `ropey`, `notify`, `anyhow`,

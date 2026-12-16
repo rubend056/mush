@@ -1,4 +1,4 @@
-//! Workspace filesystem access: safe paths, reads, listings, search, atomic
+//! Workspace filesystem access: safe paths, reads, listings, usages, atomic
 //! writes.
 
 use std::ffi::{OsStr, OsString};
@@ -20,7 +20,7 @@ use crate::usages::{FileUsages, Usages};
 /// (`.mush/wt`), the gate logs, and a note an agent kept beside them.
 ///
 /// **`.mush` is here by the human's decision, and it is a narrow rule.** The
-/// walk is the agent's map of the *work*: every root listing and every search
+/// walk is the agent's map of the *work*: a root listing or a usages walk
 /// used to answer with mush's own bookkeeping among the sources — a model
 /// reading a listing of this repo saw `session.json` and `.mush/paste/…` beside
 /// the code — which is the noise a listing exists to avoid. Only *discovery*
@@ -77,18 +77,10 @@ pub const READ_FILE_CAP: u64 = 32 * 1024 * 1024;
 /// payload up already, and the wire spells the placeholder sentence there.
 pub const IMAGE_FILE_CAP: u64 = 2 * 1024 * 1024;
 
-/// The longest file `search` opens. A pattern that matches inside a 200 MB log
-/// is a match the model does not need and a walk that takes minutes; `run_command`
-/// is the road to that file.
-pub const SEARCH_FILE_CAP: u64 = 2 * 1024 * 1024;
-
-/// The most `context` lines `search` shows on each side of a match: a bigger
-/// ask is clamped to this, not refused, because a giant context is a real
-/// request and "as many as fit" is its honest answer. Ten either side is a
-/// function's neighbourhood — the "what is this" a context is for — and still
-/// leaves a 200-row answer room for the several matches a search exists to
-/// find; past it the request is a file read, and `read_file` is the road.
-pub const SEARCH_CONTEXT_MAX: usize = 10;
+/// The longest file a text walk opens. A match inside a 200 MB log is one the
+/// model does not need and a walk that takes minutes; `run_command` is the road
+/// to that file.
+pub const WALK_FILE_CAP: u64 = 2 * 1024 * 1024;
 
 /// The sentence a read of a CRLF file appends, from its one home: the window
 /// road ([`Workspace::read_window`]) writes it under the text it shows, and
@@ -101,12 +93,6 @@ pub(crate) const CRLF_NOTE: &str =
      edit whose old_string or new_string holds a line break or a \\r is refused, a \
      line's own text still edits exactly, and run_command (`sed -i`, `perl -pi`) or \
      write_file is the road for anything across lines]";
-
-/// How much of one row's line `search` shows, in *bytes*, so one minified
-/// line cannot spend the whole result. A line past the cap is cut on a
-/// character boundary and the cut is marked ([`row_line`]): a partial line a
-/// model mistakes for the whole is a wrong fact, not a short one.
-const MATCH_LINE_CAP: usize = 240;
 
 /// The mime an image's own first bytes name, or `None` when they are not an
 /// image's. Four formats, and all four are sniffed rather than trusted to a
@@ -353,32 +339,6 @@ pub struct Workspace {
     /// once per app run and a child's once per spawn, and nothing here asks the
     /// filesystem or a transcript the workspace cannot see.
     opened: u128,
-}
-
-/// What a search found: the answer's rows, whether the cap cut them short,
-/// how many files it never opened (binary, or past [`SEARCH_FILE_CAP`]), and
-/// how many it found whose name cannot travel on the model's road
-/// (`Workspace::name_for_model`: a line break in the name, bytes that are
-/// not UTF-8, or ends `resolve` would trim).
-///
-/// A row is one line of the answer, and it has two shapes: a match is
-/// `path:line: text` and a `context` neighbour is `path-line- text`
-/// ([`Workspace::search`] argues both). The field is named for the rows and
-/// not the matches because the cap counts rows: with a context, the row the
-/// cap cut can be one no match landed on.
-///
-/// `skipped` is the field that keeps "no match" honest. A model reads a
-/// miss as "the symbol does not exist", so a search that skipped a file must
-/// say so — the count is what the tool tells it instead of a false negative.
-/// `unnamed` is the same honesty for the *name*: a row is prefixed
-/// with the path, and a path the model cannot pass back to `read_file` is a
-/// dead end, so such files are not searched and are counted instead — the same
-/// reason [`Workspace::list_files`] leaves them out (finding B9).
-pub struct Matches {
-    pub rows: Vec<String>,
-    pub more: bool,
-    pub skipped: usize,
-    pub unnamed: usize,
 }
 
 /// What a window read found: the text the model reads, and whether the window
@@ -653,7 +613,7 @@ impl Workspace {
     /// The name a *model road* hands back for a real path, or `None` when the
     /// name cannot travel as itself.
     ///
-    /// The listing and the search are data roads: what they report is what the
+    /// The listing and the usages walk are data roads: what they report is what the
     /// model passes back to `read_file`, so a reported name must be one the
     /// tools open again — [`Self::resolve`] has to return the same path. Three
     /// shapes cannot:
@@ -700,7 +660,7 @@ impl Workspace {
     /// result — a lossy decode here is what rewrote a Latin-1 `caf\xe9` as
     /// U+FFFD in the lines the model never touched (finding B6). The roads
     /// that *show* a file rather than write it stay lossy on purpose, and each
-    /// says so in its own doc ([`Self::read_window`], [`Self::search`]). The
+    /// says so in its own doc ([`Self::read_window`], [`Self::usages`]). The
     /// model's own `read_file` tool takes the window road; nothing here is a
     /// display.
     ///
@@ -1390,7 +1350,7 @@ impl Workspace {
     /// at the end: `list_files("")` used to visit every file under the root,
     /// allocate every name and sort them all, to print the first four hundred —
     /// the cost was the tree's, not the answer's (finding IN9), where
-    /// [`Self::search`] has always stopped its walk at its own cap. The order
+    /// [`Self::usages`] has always stopped its walk at its own cap. The order
     /// of the answer is then the walk's own — each directory's files in name
     /// order, its subdirectories after them, depth-first — not a global sort's:
     /// the two cannot both hold, because a global sort is exactly what needs
@@ -1448,188 +1408,11 @@ impl Workspace {
         Ok((found, truncated, unnamed))
     }
 
-    /// Every line under `rel` matching `pattern` — a regex, compiled once
-    /// before the walk — as rows of `path:line: text`, capped at `limit` rows
-    /// plus the fact that there were more.
-    ///
-    /// The pattern *is* the whole syntax (the human's decision, reversing the
-    /// literal this doc used to argue for): there is no flag argument to set,
-    /// `(?i)` is how case-insensitivity is said in the pattern itself, and a
-    /// metacharacter meant literally is escaped. The literal could not ask for
-    /// "any digit" at all, and the old argument against an engine — `rg` is
-    /// the shell's — is weakest exactly where this tool is needed: a held
-    /// machine lock refuses `run_command`. The engine is `regex-lite` rather
-    /// than the full `regex` on the same weighing — a measured +99 KB of
-    /// release binary and +0.5 s of build against +1.5 MB and +16.5 s — at
-    /// the cost of two syntax differences the schema states rather than lets a
-    /// model discover: no `\p{…}` classes, and `\w`/`\b` are ASCII-only.
-    ///
-    /// **A row is a match's line or a neighbour of one.** `context` is how many
-    /// lines either side of each match the answer shows, like `rg -C`, and it
-    /// is clamped to [`SEARCH_CONTEXT_MAX`] rather than refused: a giant
-    /// context is a real request, and "as many as fit" is its honest answer —
-    /// past ten either side the question is what the whole file holds, and
-    /// `read_file` is the road. The cap counts **rows**, not matches, and that
-    /// is the same decision seen from the other side: `limit` is the answer's
-    /// own size, so a `context` that could grow the answer with every match
-    /// would spend the whole result on one window's surroundings and hide the
-    /// matches the search exists for. With `context = 0` every row is a match
-    /// and the answer is byte for byte the one this tool has always given;
-    /// with a context, [`Matches::more`] keeps its meaning — there was one
-    /// more row than could be shown, and the row that proved it is not shown.
-    ///
-    /// The two shapes are grep's own, and that familiarity is the argument:
-    /// match rows stay exactly `path:line: text`, and a context row is
-    /// `path-line- text` — the separators are the whole difference, so a reader
-    /// of `rg -C` output reads the answer without learning a second grammar,
-    /// and a reader that keeps only `path:line:` rows keeps the matches. A
-    /// context row is numbered as the file numbers it, so it is still the
-    /// anchor a `read_file {offset}` is built from.
-    ///
-    /// **One window per run of rows, not one per match.** Two matches close
-    /// enough that their windows touch share one window — three lines apart
-    /// with `context = 2` is one run — so no line is emitted twice, and a
-    /// window is clipped to the file's first and last line, so a match on line
-    /// 1 opens at line 1. The file's lines are walked once: each is matched,
-    /// held only while it could still become a hit's pre-context (at most
-    /// `context` of them, as slices of the file's own text, not copies), and
-    /// emitted exactly once, as a match row or a context row according to the
-    /// window state it lands in. Gathering every matching line number first
-    /// would hold a minified file's million numbers to emit a window of ten:
-    /// the bound is the answer's, the same trade
-    /// [`crate::usages::rows_within`] makes.
-    ///
-    /// The match is per line and stays per line ([`text::file_lines`] is the
-    /// haystack, so a huge file is never held whole): `^` and `$` anchor a
-    /// line, and a `\n` in the pattern can never match. Binary files (a NUL
-    /// byte) and files past [`SEARCH_FILE_CAP`] are skipped — the read is
-    /// bounded to the cap + 1 like `Self::whole_read`'s, so a file that grew
-    /// behind the stat is caught by its length rather than loaded whole — and a
-    /// row's line is cut to `MATCH_LINE_CAP` bytes with the cut said, so one
-    /// minified file cannot spend the result.
-    ///
-    /// A pattern the engine refuses is a refusal, not a "no match": the parse
-    /// error travels back and the model fixes the pattern instead of reading a
-    /// silent miss, and no file is opened to find that out. An empty pattern is
-    /// refused for [`Self::usages`]'s reason — the empty regex matches every
-    /// line, so a patternless call would be a capped listing rather than a
-    /// search.
-    ///
-    /// A row's line is the *file's* line: no paint-time sanitizing, no
-    /// `trim_end`, and a CRLF ending's `\r` stays ([`text::file_lines`]). This
-    /// is a model road, and the model's roads are data — a line a search shows
-    /// that the file does not hold is a line the model copies into an
-    /// `old_string` and reads "not found" (finding B8). The pane that paints
-    /// the result sanitizes its own copy ([`text::sanitize`]), which is where
-    /// the escape sequences go.
-    ///
-    /// The decode is **lossy on purpose**, like [`Self::read_window`]'s and for
-    /// the same reason: a search only shows what it found, so a file in another
-    /// encoding is searched as U+FFFD rather than skipped — a Latin-1 config the
-    /// model can still find a symbol in is worth more than a miss the model
-    /// cannot see through. A file that is not valid UTF-8 is not "binary" here;
-    /// the skip counter is for the files (blobs, NUL-bearing) that have no text
-    /// to search at all.
-    ///
-    /// What it skipped is counted and travels back with the rows
-    /// ([`Matches::skipped`]): a search that says "no match" while it never
-    /// opened a file is a false negative a model will act on. Files whose name
-    /// cannot travel on the model's road (`Self::name_for_model`) are not
-    /// opened either, and are counted the same way ([`Matches::unnamed`]) — a
-    /// row is prefixed with the path, and a path the model cannot pass
-    /// back to `read_file` would be a dead end (finding B9).
-    ///
-    /// Like the listing, the name is checked for real before the walk
-    /// (`Self::real_path`): a link inside the root cannot make the search
-    /// read files outside it, and the files it does read are the ones under
-    /// the name the model gave.
-    pub fn search(
-        &self,
-        pattern: &str,
-        rel: &str,
-        limit: usize,
-        context: usize,
-    ) -> Result<Matches, String> {
-        if pattern.is_empty() {
-            return Err("`pattern` must not be empty".to_string());
-        }
-        // Compiled once, before the walk: a bad pattern is an argument error
-        // the model can fix, not a fact about a file, and no file is opened to
-        // find it out.
-        let regex = regex_lite::Regex::new(pattern)
-            .map_err(|err| format!("`pattern` is not a valid regex: {err}"))?;
-        let start = self.resolve(rel)?;
-        self.real_path(&start, rel)?;
-        if fs::symlink_metadata(&start).is_err() {
-            return Err(format!("no such path: `{rel}`"));
-        }
-        // A giant context is clamped, not refused: the ask is real and a
-        // window of "as many as fit" answers it honestly. The clamp is here
-        // and not in the schema because a caller that forgets it must still be
-        // bounded.
-        let context = context.min(SEARCH_CONTEXT_MAX);
-        let mut rows = Vec::new();
-        let mut more = false;
-        let mut skipped = 0usize;
-        let mut unnamed = 0usize;
-        self.walk(&start, &mut |path: &Path| {
-            // The name is needed before the file is opened: it is the row's
-            // prefix, and a name that cannot travel is not searched.
-            let Some(name) = self.name_for_model(path) else {
-                unnamed += 1;
-                return true;
-            };
-            let Ok(meta) = fs::metadata(path) else {
-                skipped += 1;
-                return true;
-            };
-            if meta.len() > SEARCH_FILE_CAP {
-                skipped += 1;
-                return true;
-            }
-            // Bounded like the other two readers: the stat above saw a file
-            // within the cap, and one that grew past it since is a skip rather
-            // than a whole load.
-            let Ok(bytes) = read_bounded(path, SEARCH_FILE_CAP) else {
-                skipped += 1;
-                return true;
-            };
-            if bytes.len() as u64 > SEARCH_FILE_CAP {
-                skipped += 1;
-                return true;
-            }
-            if bytes.contains(&0) {
-                skipped += 1;
-                return true;
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            // The room the answer has left is the room this file's rows are
-            // built against: `search_rows` answers one row past it when there
-            // was more, which is this walk's proof, not the file's cost.
-            let room = limit.saturating_sub(rows.len());
-            rows.extend(search_rows(&regex, &name, &text, room, context));
-            if rows.len() > limit {
-                // The cap's own row is the proof of "there is more": it is not
-                // shown, `more` is set, and the walk ends here.
-                rows.truncate(limit);
-                more = true;
-                return false;
-            }
-            true
-        });
-        Ok(Matches {
-            rows,
-            more,
-            skipped,
-            unnamed,
-        })
-    }
-
     /// Every line under the workspace root that mentions `symbol` at a word
     /// boundary, grouped by file — the `usages` tool's walk.
     ///
-    /// The walk is [`Self::search`]'s, and a line's rows are
-    /// [`crate::usages::rows_within`]': the same `SKIP_DIRS`, [`SEARCH_FILE_CAP`],
+    /// The walk is [`Self::list_files`]'s, and a line's rows are
+    /// [`crate::usages::rows_within`]': the same `SKIP_DIRS`, [`WALK_FILE_CAP`],
     /// bounded read, binary skip, lossy decode, `name_for_model` rule and cap
     /// semantics, because a second walker would be a second answer to "what is
     /// a workspace file, and what may a result read?" and the two would drift.
@@ -1646,17 +1429,17 @@ impl Workspace {
     /// line's text, on a file whose lines end without a line feed or in the
     /// middle of one.
     ///
-    /// The name is needed before the file is opened for `search`'s reason: a
+    /// The name is needed before the file is opened for the listing's reason: a
     /// row under a name the model cannot pass back to `read_file` is a dead
-    /// end, so such files are counted in [`Usages::unnamed`] and never
-    /// searched. Files the walk never opened (binary, past the cap, unreadable)
+    /// end, so such files are counted in [`Usages::unnamed`] and never walked.
+    /// Files the walk never opened (binary, past the cap, unreadable)
     /// are counted in [`Usages::skipped`]; the files it *did* read are counted
     /// in [`Usages::scanned`], because a miss that says how much it read is a
     /// smaller claim than "no match" — and the claim a miss makes is the whole
     /// reason these counters exist.
     ///
-    /// The cap stops the walk where it lands, like the search's and the
-    /// listing's: the first row the cap cannot keep sets [`Usages::more`] and
+    /// The cap stops the walk where it lands, like the listing's: the first
+    /// row the cap cannot keep sets [`Usages::more`] and
     /// ends the walk. The row that made the answer one over the cap is the
     /// whole proof that there was more, and walking on past it would be the
     /// tree's cost rather than the answer's. The bound holds inside one file
@@ -1678,7 +1461,7 @@ impl Workspace {
         let mut found = Usages::default();
         self.walk(&self.root, &mut |path: &Path| {
             // The name is needed before the file is opened: it is the group's
-            // prefix, and a name that cannot travel is not searched.
+            // prefix, and a name that cannot travel is not walked.
             let Some(name) = self.name_for_model(path) else {
                 found.unnamed += 1;
                 return true;
@@ -1687,18 +1470,18 @@ impl Workspace {
                 found.skipped += 1;
                 return true;
             };
-            if meta.len() > SEARCH_FILE_CAP {
+            if meta.len() > WALK_FILE_CAP {
                 found.skipped += 1;
                 return true;
             }
             // Bounded like the other readers: the stat saw a file within the
             // cap, and one that grew past it since is a skip rather than a
             // whole load.
-            let Ok(bytes) = read_bounded(path, SEARCH_FILE_CAP) else {
+            let Ok(bytes) = read_bounded(path, WALK_FILE_CAP) else {
                 found.skipped += 1;
                 return true;
             };
-            if bytes.len() as u64 > SEARCH_FILE_CAP {
+            if bytes.len() as u64 > WALK_FILE_CAP {
                 found.skipped += 1;
                 return true;
             }
@@ -1736,7 +1519,7 @@ impl Workspace {
     /// symlinked directories, and never this workspace's worktree directory
     /// ([`Self::is_worktree_path`]) — calling `visit` until it answers
     /// `false`. A `start` that is itself a file visits that one file, so "list this path"
-    /// and "search this path" answer about the file the model named instead of
+    /// answers about the file the model named instead of
     /// claiming there is nothing there. The start's own type is asked with
     /// `symlink_metadata`, like every child's is: `is_file` would follow a
     /// symlink and make the *start* the one symlinked directory the walk
@@ -1747,7 +1530,7 @@ impl Workspace {
     /// (The roads that call this check the name with [`Self::real_path`] first,
     /// so a link that leaves the root never reaches here.)
     ///
-    /// One walker for the listing and the search: a second one is a second
+    /// One walker for the listing and the usages walk: a second one is a second
     /// answer to "what is a workspace file", and the two drift.
     fn walk(&self, start: &Path, visit: &mut dyn FnMut(&Path) -> bool) {
         let Ok(kind) = fs::symlink_metadata(start) else {
@@ -1901,7 +1684,7 @@ impl Workspace {
 /// strict and refuses. The *window* road ([`Workspace::read_window`]) shows
 /// what it read and never writes it back, so it decodes lossily: the
 /// alternative is refusing to show the model a file it can still convert with
-/// `run_command`. [`Workspace::search`] makes the same lossy choice for the
+/// `run_command`. [`Workspace::usages`] makes the same lossy choice for the
 /// same reason, one file at a time, and says so in its own doc.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Decoding {
@@ -2335,135 +2118,16 @@ fn create_paste_file(dir: &Path, millis: u128, mime: &str) -> Result<(String, fs
 
 /// The bytes of `path` read under `cap`, bounded to `cap + 1` so a file that
 /// grew behind the caller's own stat is caught by its length instead of loaded
-/// whole — the bound [`Workspace::whole_read`] and [`Workspace::image_at`]
-/// keep, and the one [`Workspace::search`]'s read used to keep only from the
-/// stat. A bound checked from `metadata` alone is no bound on a file that is
-/// still growing; `cap + 1` is what lets the caller answer "past the cap"
-/// without coming back for the file's real size.
+/// whole — the bound [`Workspace::whole_read`], [`Workspace::image_at`] and
+/// [`Workspace::usages`] keep: a bound checked from `metadata` alone is no
+/// bound on a file that is still growing; `cap + 1` is what lets the caller
+/// answer "past the cap" without coming back for the file's real size.
 fn read_bounded(path: &Path, cap: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?
         .take(cap + 1)
         .read_to_end(&mut bytes)?;
     Ok(bytes)
-}
-
-/// One file's rows for [`Workspace::search`]: the match rows and the context
-/// lines around them, at most `room + 1` rows.
-///
-/// The window state is one line wide of memory. `window_end` is the last line
-/// the hit that opened the current window reaches; `pending` holds the lines
-/// walked since the last emitted row that a later hit could still reach back
-/// to — at most `context` of them, as slices of the file's own text, so a file
-/// with no matches costs no allocation and a minified file's million matches
-/// cost the answer's rows. A line inside an open window is emitted the moment
-/// it is walked; the lines between windows are held until a hit claims them as
-/// its pre-context or the next line proves they are out of reach. Every line
-/// is walked once and emitted once, and no line is emitted twice — a hit
-/// inside the open window it lands in only extends that window's end.
-///
-/// The bound is the answer's, the same shape [`crate::usages::rows_within`]
-/// argues: one past `room`, and exactly `room + 1` rows when the file held a
-/// further row — the caller's cut is then the walk's, and the row that made the
-/// answer one over the room is the whole proof that there was more.
-fn search_rows(
-    regex: &regex_lite::Regex,
-    name: &str,
-    text: &str,
-    room: usize,
-    context: usize,
-) -> Vec<String> {
-    // One past the room: `room + 1` rows are the proof of "there is more",
-    // and nothing beyond them can enter the answer the caller builds.
-    let keep = room.saturating_add(1);
-    let mut rows: Vec<String> = Vec::new();
-    let mut pending: Vec<(usize, &str)> = Vec::new();
-    let mut window_end: Option<usize> = None;
-    for (number, line) in text::file_lines(text).enumerate() {
-        if regex.is_match(line) {
-            // The held lines are this match's pre-context and the window it
-            // opens reaches back over them; they go out first, in line order.
-            for (held, text) in pending.drain(..) {
-                if rows.len() == keep {
-                    return rows;
-                }
-                rows.push(context_row(name, held, text, context));
-            }
-            if rows.len() == keep {
-                return rows;
-            }
-            rows.push(match_row(name, number, line));
-            window_end = Some(number + context);
-            continue;
-        }
-        if let Some(end) = window_end {
-            if number <= end {
-                // Inside the open window: this line is context of the hit that
-                // opened it, and a later hit inside the window would make it
-                // interior — the same row either way, emitted once.
-                if rows.len() == keep {
-                    return rows;
-                }
-                rows.push(context_row(name, number, line, context));
-                continue;
-            }
-            window_end = None;
-        }
-        // No window reaches this line: it can only become the pre-context of a
-        // *later* hit, and only while fewer than `context` lines stand between
-        // it and that hit. An older line is out of reach of every hit to come,
-        // so it is dropped rather than carried.
-        pending.push((number, line));
-        if pending.len() > context {
-            pending.remove(0);
-        }
-    }
-    rows
-}
-
-/// A match row: `path:line: text`, the shape this tool has always printed,
-/// with the line's own number after the colon.
-fn match_row(name: &str, number: usize, line: &str) -> String {
-    format!("{name}:{}: {}", number + 1, row_line(line, None))
-}
-
-/// A context row: `path-line- text`, grep's shape for a line the match is not
-/// on but the window shows. The separators are what tell it apart from a match
-/// row, and the file's own line number stays in it so a context row is still an
-/// anchor for `read_file {offset}`.
-fn context_row(name: &str, number: usize, line: &str, context: usize) -> String {
-    format!("{name}-{}- {}", number + 1, row_line(line, Some(context)))
-}
-
-/// One row's line, as `search` hands it to a model: the file's own bytes,
-/// cut only past [`MATCH_LINE_CAP`] and with the cut said.
-///
-/// It is deliberately not [`text::truncate`]: that sanitizes for a pane, and it
-/// would delete the line's escape sequences and control bytes, turn a bare `\r`
-/// into `␍` and trim the line's own trailing whitespace — a line the file does
-/// not hold (finding B8). Nor is it `trim_end`ed: a search result is a
-/// location, and the model may ask about the spaces. The cut uses
-/// [`text::boundary_at_or_before`] and the marker names the road that prints
-/// the whole line, the same shape [`truncate_for_model`] uses for output; a
-/// line the cap did not touch comes back exactly.
-///
-/// The road is the row's own: the pattern alone (`rg -n`) prints a match line
-/// whole, while a context line needs the window it sits in (`rg -n -C n`) — a
-/// marker naming the wrong road would send the model to a command whose output
-/// cannot hold the line.
-fn row_line(line: &str, context: Option<usize>) -> String {
-    if line.len() <= MATCH_LINE_CAP {
-        return line.to_string();
-    }
-    let cut = text::boundary_at_or_before(line, MATCH_LINE_CAP);
-    let road = match context {
-        Some(context) => format!("rg -n -C {context}"),
-        None => "rg -n".to_string(),
-    };
-    format!(
-        "{}… [mush: line cut at {MATCH_LINE_CAP} bytes — run_command (`{road}`) prints it whole]",
-        &line[..cut]
-    )
 }
 
 /// The marker [`truncate_for_model`] appends when it cuts a head at `cap`
@@ -2813,8 +2477,8 @@ mod tests {
     /// cannot travel *as itself* (a line break, bytes that are not UTF-8, ends
     /// `resolve` would trim) is not handed over as a path at all, because the
     /// listing's own shape would read it as two entries or as a different file:
-    /// it is counted instead, for the tool layer to say so. A search names the
-    /// same file the same way (finding B9).
+    /// it is counted instead, for the tool layer to say so. The usages walk
+    /// names the same file the same way (finding B9).
     #[test]
     fn a_listed_path_can_be_opened_again() {
         use std::os::unix::ffi::OsStrExt;
@@ -2845,20 +2509,23 @@ mod tests {
             );
         }
 
-        // The search names the file the same way, and its path opens too. The
-        // three unnameable files are counted, not reported under a name that
+        // The usages walk names the file the same way, and its path opens too.
+        // The three unnameable files are counted, not reported under a name that
         // opens something else (or nothing).
-        let found = ws.search("the real file", "", 10, 0).unwrap();
-        assert_eq!(found.rows, vec![r"a\b.txt:1: the real file".to_string()]);
+        let found = ws.usages("real", 10).unwrap();
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.groups[0].file, r"a\b.txt");
         assert_eq!(found.unnamed, 3);
-        let named = found.rows[0].split(':').next().unwrap();
-        assert_eq!(ws.read_file(named).unwrap(), "the real file\n");
+        assert_eq!(
+            ws.read_file(&found.groups[0].file).unwrap(),
+            "the real file\n"
+        );
 
-        // A search that never looked into the newline-named file is not a
-        // silent miss, and a directory of only such names is not "no files".
-        let found = ws.search("the newline file", "", 10, 0).unwrap();
-        assert!(found.rows.is_empty());
-        assert_eq!(found.unnamed, 3);
+        // A walk that never looked into the newline-named file is not a silent
+        // miss, and a directory of only such names is not "no files".
+        let none = ws.usages("newline", 10).unwrap();
+        assert!(none.groups.is_empty());
+        assert_eq!(none.unnamed, 3);
         let dir = ws.root().join("only");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("x\ny"), "no pattern\n").unwrap();
@@ -2869,7 +2536,7 @@ mod tests {
         let _ = fs::remove_dir_all(ws.root());
     }
 
-    /// A live sibling's checkout is not a place mush lists, searches, reads or
+    /// A live sibling's checkout is not a place mush lists, walks, reads or
     /// writes (finding IN7). `.mush` is deliberately not skipped — the session
     /// file is a file a model may be asked to look at — but `.mush/wt/<id>` is
     /// one live git worktree per isolated child, and every one of them is a
@@ -2908,9 +2575,9 @@ mod tests {
         );
         assert!(ws.list_files(".mush/wt", 10).is_err());
 
-        // The search never reads the sibling's file.
-        let found = ws.search("fn sibling", "", 100, 0).unwrap();
-        assert!(found.rows.is_empty(), "{:?}", found.rows);
+        // The usage walk never reads the sibling's file.
+        let found = ws.usages("sibling", 100).unwrap();
+        assert!(found.groups.is_empty(), "{:?}", found.groups);
 
         // A read of the path the old listing handed over is refused...
         let refused = ws
@@ -2949,8 +2616,8 @@ mod tests {
     }
 
     /// `.mush` is mush's own state and not part of the walk's map of the work
-    /// (the human's decision, [`SKIP_DIRS`]): a root listing and a search answer
-    /// with the sources alone, where they used to carry `session.json`, the
+    /// (the human's decision, [`SKIP_DIRS`]): a root listing and a usages walk
+    /// answer with the sources alone, where they used to carry `session.json`, the
     /// pastes and the gate logs among them. *Reach* is the other half and is
     /// untouched — a walk *started* at `.mush` still descends into it, and a
     /// file under it is still opened by name — because that is the road the
@@ -2971,9 +2638,11 @@ mod tests {
             "the map is the work, not the bookkeeping"
         );
 
-        // A search is the same walk, so it cannot spend a match on a gate log.
-        let found = ws.search("held", "", 100, 0).unwrap();
-        assert_eq!(found.rows, vec!["src.rs:1: fn held() {}".to_string()]);
+        // The usages walk is the same walk, so it cannot spend a row on a gate
+        // log.
+        let found = ws.usages("held", 100).unwrap();
+        assert_eq!(found.hits(), 1);
+        assert_eq!(found.groups[0].file, "src.rs");
 
         // Reach: the start directory is never name-checked, so a walk asked for
         // `.mush` still lists it, and the paste's own file still opens by name.
@@ -2991,9 +2660,9 @@ mod tests {
     /// directories, so the order it produces is not a global sort's: a global
     /// sort puts `a/z.txt` before `z.txt` (`'.' < '/'`), and a listing cut
     /// *after* that sort answered `[a.txt, a/z.txt]` — the whole tree walked,
-    /// every name allocated and sorted, to print two names, where `search` had
-    /// always stopped its walk at its own cap. The cap now stops this walk at
-    /// the third name.
+    /// every name allocated and sorted, to print two names, where the usages
+    /// walk has always stopped its own at its cap. The cap now stops this walk
+    /// at the third name.
     #[test]
     fn a_listing_cap_stops_the_walk_instead_of_the_sort() {
         let ws = temp_workspace("list-cap");
@@ -4354,7 +4023,7 @@ mod tests {
 
     /// Every road that touches the filesystem asks what really lies under a
     /// name (finding B4): `resolve` is lexical, so a link the root *contains*
-    /// used to carry reads, writes, listings and searches out of the workspace
+    /// used to carry reads, writes, listings and usage walks out of the workspace
     /// (`write_file("out/written.txt")` landed in the link's directory). The
     /// outside directory is the proof of the refusal, and the positive twin
     /// rides in the same test: a link to a file *inside* the root still reads,
@@ -4376,26 +4045,19 @@ mod tests {
         fs::write(ws.root().join("inside.txt"), "INSIDE\n").unwrap();
         symlink(ws.root().join("inside.txt"), ws.root().join("link.txt")).unwrap();
 
-        let mut refusals = vec![
+        let refusals = vec![
             ws.read_file("out/secret.txt").unwrap_err(),
             ws.write_file("out/written.txt", "ESCAPED\n").unwrap_err(),
             ws.list_files("out", 100).unwrap_err(),
         ];
-        // `Matches` carries no `Debug`, so the search's refusal is matched out
-        // by hand rather than unwrapped.
-        refusals.push(match ws.search("DEEP", "out", 100, 0) {
-            Err(refused) => refused,
-            Ok(found) => panic!(
-                "a search through a link out of the root must be refused, not run: {:?}",
-                found.rows
-            ),
-        });
         for refused in refusals {
             assert!(
                 refused.contains("outside the workspace"),
                 "names the escape: {refused}"
             );
         }
+        // The usage walk does not follow the link either.
+        assert!(ws.usages("DEEP", 100).unwrap().groups.is_empty());
         assert!(
             !outside.join("written.txt").exists(),
             "nothing landed outside"
@@ -5017,415 +4679,8 @@ mod tests {
         let _ = fs::remove_dir_all(ws.root());
     }
 
-    /// A search result is the file's line, not a display's: the trailing
-    /// spaces, the control byte and the escape sequence all come back, and so
-    /// does the `\r` of a CRLF ending — the bytes the file holds at that line
-    /// number. A line past the cap is cut on a character boundary and the cut
-    /// is said, never silently shortened (finding B8).
-    #[test]
-    fn a_searched_line_is_the_files_own_bytes() {
-        let ws = temp_workspace("search-bytes");
-        let line = "before\rneedle \x1b[31m \x07  ";
-        fs::write(ws.root().join("raw.txt"), format!("{line}\n")).unwrap();
-        assert_eq!(
-            ws.read_file("raw.txt").unwrap(),
-            format!("{line}\n"),
-            "the strict read and the search line are the same bytes"
-        );
-        let found = ws.search("needle", ".", 10, 0).unwrap();
-        assert_eq!(
-            found.rows,
-            vec![format!("raw.txt:1: {line}")],
-            "no sanitizing, no trim_end: the line comes back byte for byte"
-        );
-
-        // The `\r` of a CRLF ending is the file's byte too.
-        fs::write(ws.root().join("crlf.txt"), "needle\r\nnext\r\n").unwrap();
-        let found = ws.search("needle", "crlf.txt", 10, 0).unwrap();
-        assert_eq!(found.rows, vec!["crlf.txt:1: needle\r".to_string()]);
-
-        // A line past the cap is cut on a character boundary and marked, never
-        // silently shortened.
-        let long = format!("needle{}", "x".repeat(2 * MATCH_LINE_CAP));
-        ws.write_file("long.txt", &format!("{long}\n")).unwrap();
-        let found = ws.search("needle", "long.txt", 10, 0).unwrap();
-        let reported = &found.rows[0];
-        assert!(
-            reported.starts_with(&format!("long.txt:1: {}", &long[..MATCH_LINE_CAP])),
-            "{reported}"
-        );
-        assert!(reported.contains("line cut at"), "{reported}");
-        assert!(reported.len() < long.len(), "the cut is real");
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// `pattern` is a regex and not a literal, and the escape rule is the cost
-    /// the schema states: `a(1)` is the group matching `a1`, so the model that
-    /// meant the file's `a(1)` literally gets a miss until it writes `a\(1\)`.
-    /// The literal this replaced could not ask for "any digit" at all.
-    #[test]
-    fn a_pattern_is_a_regex_and_a_metacharacter_is_escaped_for_it() {
-        let ws = temp_workspace("search-regex");
-        fs::write(ws.root().join("a.txt"), "a(1)\na1\n").unwrap();
-        let grouped = ws.search("a(1)", "", 10, 0).unwrap();
-        assert_eq!(grouped.rows, vec!["a.txt:2: a1".to_string()]);
-        let escaped = ws.search(r"a\(1\)", "", 10, 0).unwrap();
-        assert_eq!(escaped.rows, vec!["a.txt:1: a(1)".to_string()]);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// Case-insensitivity is the pattern's own `(?i)` — the flag argument the
-    /// call used to carry is gone — and the fold is the engine's, which is
-    /// ASCII-only, not the Unicode `to_lowercase` the old flag ran.
-    #[test]
-    fn case_insensitivity_is_the_patterns_own_i_flag() {
-        let ws = temp_workspace("search-ignore-case");
-        fs::write(ws.root().join("a.txt"), "NEEDLE\nneedle\n").unwrap();
-        let found = ws.search("(?i)needle", "", 10, 0).unwrap();
-        assert_eq!(
-            found.rows,
-            vec!["a.txt:1: NEEDLE".to_string(), "a.txt:2: needle".to_string()]
-        );
-        let exact = ws.search("needle", "", 10, 0).unwrap();
-        assert_eq!(exact.rows, vec!["a.txt:2: needle".to_string()]);
-
-        // The fold a model might expect from the old flag is not there: `(?i)é`
-        // is not `É`, because `regex-lite` folds ASCII only.
-        fs::write(ws.root().join("unicode.txt"), "É\n").unwrap();
-        let unicode = ws.search("(?i)é", "unicode.txt", 10, 0).unwrap();
-        assert!(unicode.rows.is_empty(), "{:?}", unicode.rows);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// `\b` is a word boundary, and the engine's word characters are ASCII:
-    /// `\bheld\b` finds the word and not `beheld`, while a boundary at a `β`
-    /// is not one — the limit the schema names rather than lets a model
-    /// discover.
-    #[test]
-    fn a_word_boundary_is_ascii() {
-        let ws = temp_workspace("search-word-boundary");
-        fs::write(ws.root().join("a.txt"), "held\nbeheld\nβββ\n").unwrap();
-        let found = ws.search(r"\bheld\b", "", 10, 0).unwrap();
-        assert_eq!(found.rows, vec!["a.txt:1: held".to_string()]);
-        let unicode = ws.search(r"\bβββ\b", "", 10, 0).unwrap();
-        assert!(unicode.rows.is_empty(), "{:?}", unicode.rows);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// The haystack is one line, not the whole file: `^`/`$` anchor a line and
-    /// a pattern holding `\n` can never match, which is what a `path:line:
-    /// text` row needs — and why the walk is per line instead of the file's
-    /// whole text.
-    #[test]
-    fn the_match_is_one_line_and_the_anchors_are_a_lines() {
-        let ws = temp_workspace("search-per-line");
-        fs::write(ws.root().join("a.txt"), "one\ntwo\n").unwrap();
-        let anchored = ws.search("^two$", "", 10, 0).unwrap();
-        assert_eq!(anchored.rows, vec!["a.txt:2: two".to_string()]);
-        let across = ws.search("one\ntwo", "", 10, 0).unwrap();
-        assert!(across.rows.is_empty(), "{:?}", across.rows);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// The cap's contract survives a pattern that matches every line: the
-    /// first `limit` rows come back, `more` is set, and the walk stops at the
-    /// line that proved there was more rather than walking the rest.
-    #[test]
-    fn a_pattern_that_matches_every_line_still_respects_the_cap() {
-        let ws = temp_workspace("search-cap-everything");
-        fs::write(ws.root().join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        let found = ws.search(".*", "", 2, 0).unwrap();
-        assert_eq!(
-            found.rows,
-            vec!["a.txt:1: one".to_string(), "a.txt:2: two".to_string()]
-        );
-        assert!(found.more, "the third line is the proof of more");
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// A pattern the engine refuses is the call's refusal, not a "no match":
-    /// the engine's own words travel back so the pattern can be fixed, and the
-    /// walk never runs — there are no rows to show for an argument that never
-    /// parsed.
-    #[test]
-    fn a_bad_pattern_is_refused_with_the_engines_own_words() {
-        let ws = temp_workspace("search-bad-pattern");
-        fs::write(ws.root().join("a.txt"), "needle\n").unwrap();
-        // `Matches` carries no `Debug`, so the refusal is matched out by hand
-        // rather than unwrapped.
-        let refused = match ws.search("needle(", "", 10, 0) {
-            Err(refused) => refused,
-            Ok(found) => panic!("a bad pattern must be refused, not run: {:?}", found.rows),
-        };
-        assert!(refused.contains("`pattern`"), "{refused}");
-        assert!(
-            refused.contains("found open group without closing ')'"),
-            "the engine's own words: {refused}"
-        );
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// An empty pattern is refused, like [`Workspace::usages`]'s empty symbol:
-    /// the empty regex matches every line, so a patternless call would answer
-    /// with the cap's worth of the workspace instead of a search.
-    #[test]
-    fn an_empty_pattern_is_refused() {
-        let ws = temp_workspace("search-empty-pattern");
-        fs::write(ws.root().join("a.txt"), "one\ntwo\n").unwrap();
-        let refused = match ws.search("", "", 10, 0) {
-            Err(refused) => refused,
-            Ok(found) => panic!(
-                "an empty pattern must be refused, not run: {:?}",
-                found.rows
-            ),
-        };
-        assert_eq!(refused, "`pattern` must not be empty");
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// `context` is the neighbours, and the answer is `rg -C`'s: a match with
-    /// `context = 2` shows exactly the two lines either side of it, numbered as
-    /// the file numbers them. The match keeps the `path:line: text` shape and a
-    /// neighbour is `path-line- text` — the two separators are the whole
-    /// grammar, and every model has read it.
-    #[test]
-    fn a_match_with_context_shows_the_lines_either_side() {
-        let ws = temp_workspace("search-context");
-        fs::write(ws.root().join("a.txt"), "one\ntwo\nNEEDLE\nthree\nfour\n").unwrap();
-        let found = ws.search("NEEDLE", "a.txt", 10, 2).unwrap();
-        assert_eq!(
-            found.rows,
-            vec![
-                "a.txt-1- one".to_string(),
-                "a.txt-2- two".to_string(),
-                "a.txt:3: NEEDLE".to_string(),
-                "a.txt-4- three".to_string(),
-                "a.txt-5- four".to_string(),
-            ],
-            "the file's lines 1..5, its own numbers, one row shape each"
-        );
-        assert!(!found.more);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// Two matches whose windows overlap are one window: three lines apart with
-    /// `context = 2` shares the lines between them, and each line comes back
-    /// once — the answer is a run of the file, not a window per match with the
-    /// shared rows said twice.
-    #[test]
-    fn two_nearby_matches_share_one_window_and_no_line_twice() {
-        let ws = temp_workspace("search-context-merge");
-        fs::write(
-            ws.root().join("a.txt"),
-            "one\ntwo\nHIT\nfour\nHIT\nsix\nseven\n",
-        )
-        .unwrap();
-        let found = ws.search("HIT", "a.txt", 10, 2).unwrap();
-        assert_eq!(
-            found.rows,
-            vec![
-                "a.txt-1- one".to_string(),
-                "a.txt-2- two".to_string(),
-                "a.txt:3: HIT".to_string(),
-                "a.txt-4- four".to_string(),
-                "a.txt:5: HIT".to_string(),
-                "a.txt-6- six".to_string(),
-                "a.txt-7- seven".to_string(),
-            ],
-            "windows [1..5] and [3..7] are one run of [1..7]"
-        );
-        for row in &found.rows {
-            assert_eq!(
-                found.rows.iter().filter(|other| *other == row).count(),
-                1,
-                "a line is shown once: {row}"
-            );
-        }
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// A window is clipped to the file: a match on the first line opens at line
-    /// 1 and a match on the last line closes at it. There is no line 0 and no
-    /// line past the end for a window to reach for.
-    #[test]
-    fn a_window_never_runs_past_the_files_ends() {
-        let ws = temp_workspace("search-context-ends");
-        fs::write(ws.root().join("top.txt"), "NEEDLE\none\ntwo\n").unwrap();
-        let top = ws.search("NEEDLE", "top.txt", 10, 2).unwrap();
-        assert_eq!(
-            top.rows,
-            vec![
-                "top.txt:1: NEEDLE".to_string(),
-                "top.txt-2- one".to_string(),
-                "top.txt-3- two".to_string(),
-            ]
-        );
-        fs::write(ws.root().join("bottom.txt"), "one\ntwo\nNEEDLE\n").unwrap();
-        let bottom = ws.search("NEEDLE", "bottom.txt", 10, 2).unwrap();
-        assert_eq!(
-            bottom.rows,
-            vec![
-                "bottom.txt-1- one".to_string(),
-                "bottom.txt-2- two".to_string(),
-                "bottom.txt:3: NEEDLE".to_string(),
-            ]
-        );
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// `context = 0` is the answer this tool has always given, byte for byte:
-    /// every row is a match row and nothing stands between two matches. A
-    /// neighbour is the next answer, so zero is a real choice and not an
-    /// accidental default.
-    #[test]
-    fn context_zero_is_the_answer_the_tool_has_always_given() {
-        let ws = temp_workspace("search-context-zero");
-        fs::write(ws.root().join("a.txt"), "one\nNEEDLE\ntwo\nNEEDLE\nfour\n").unwrap();
-        let zero = ws.search("NEEDLE", "a.txt", 10, 0).unwrap();
-        assert_eq!(
-            zero.rows,
-            vec!["a.txt:2: NEEDLE".to_string(), "a.txt:4: NEEDLE".to_string()]
-        );
-        assert!(
-            zero.rows
-                .iter()
-                .all(|row| row.contains(":2: ") || row.contains(":4: ")),
-            "no context row at all: {:?}",
-            zero.rows
-        );
-        let one = ws.search("NEEDLE", "a.txt", 10, 1).unwrap();
-        assert_ne!(one.rows, zero.rows);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// A huge `context` is clamped to [`SEARCH_CONTEXT_MAX`] and answered, not
-    /// refused: a thousand is a real request — "show me the whole
-    /// neighbourhood" — and the ten either side that fit is its honest answer.
-    /// The clamp is the constant and the constant is the answer: the two calls
-    /// agree byte for byte and the window is exactly the clamped width.
-    #[test]
-    fn a_huge_context_is_clamped_to_the_named_maximum() {
-        let ws = temp_workspace("search-context-clamp");
-        let mut lines: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
-        lines[15] = "NEEDLE".to_string();
-        fs::write(ws.root().join("a.txt"), format!("{}\n", lines.join("\n"))).unwrap();
-        let asked = ws.search("NEEDLE", "a.txt", 100, 1000).unwrap();
-        let clamped = ws
-            .search("NEEDLE", "a.txt", 100, SEARCH_CONTEXT_MAX)
-            .unwrap();
-        assert_eq!(asked.rows, clamped.rows);
-        assert_eq!(
-            asked.rows.len(),
-            2 * SEARCH_CONTEXT_MAX + 1,
-            "the match and its ten either side: {:?}",
-            asked.rows
-        );
-        assert_eq!(asked.rows.first().unwrap(), "a.txt-6- line 6");
-        assert_eq!(asked.rows[SEARCH_CONTEXT_MAX], "a.txt:16: NEEDLE");
-        assert_eq!(asked.rows.last().unwrap(), "a.txt-26- line 26");
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// The cap counts **rows**, so a context cannot blow past it: four rows
-    /// fit, the fifth is the proof, and `more` says there was one — the second
-    /// match is not shown, and the window it opens is not pretended closed. The
-    /// rows the answer does hold are the answer's first four, not a whole
-    /// window and not a count of matches.
-    #[test]
-    fn the_cap_counts_rows_so_context_cannot_blow_past_it() {
-        let ws = temp_workspace("search-context-cap");
-        let mut lines: Vec<String> = (1..=20).map(|n| format!("line {n}")).collect();
-        lines[0] = "NEEDLE".to_string();
-        lines[9] = "NEEDLE".to_string();
-        fs::write(ws.root().join("a.txt"), format!("{}\n", lines.join("\n"))).unwrap();
-        let found = ws.search("NEEDLE", "a.txt", 4, 2).unwrap();
-        assert_eq!(
-            found.rows,
-            vec![
-                "a.txt:1: NEEDLE".to_string(),
-                "a.txt-2- line 2".to_string(),
-                "a.txt-3- line 3".to_string(),
-                "a.txt-8- line 8".to_string(),
-            ],
-            "the first four rows of the whole answer"
-        );
-        assert!(found.more, "the second match is the proof of more");
-        // The room is the answer's and not the file's: a wider cap shows the
-        // second window whole and clears `more`.
-        let wider = ws.search("NEEDLE", "a.txt", 20, 2).unwrap();
-        assert_eq!(wider.rows.len(), 8, "3 rows then 5: {:?}", wider.rows);
-        assert!(!wider.more);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// The two shapes are told apart by the row's own punctuation: a match row
-    /// is `path:line: text` and a context row is `path-line- text`, so the
-    /// digest's own parse of a row names a file for a match and for a context
-    /// row names nothing — a reader that keeps only match rows keeps exactly
-    /// the matches.
-    #[test]
-    fn a_context_row_is_told_from_a_match_row_by_its_own_shape() {
-        let ws = temp_workspace("search-context-shapes");
-        fs::write(ws.root().join("a.txt"), "one\nNEEDLE\ntwo\n").unwrap();
-        let found = ws.search("NEEDLE", "a.txt", 10, 1).unwrap();
-        assert_eq!(found.rows.len(), 3);
-        // The digest's `match_file` rule, run here: the first `:` followed by
-        // digits and another `:` names the file a match row is in. A context
-        // row's separators are dashes, so it parses as no row at all.
-        fn match_file(row: &str) -> Option<&str> {
-            for (at, byte) in row.bytes().enumerate() {
-                if byte != b':' {
-                    continue;
-                }
-                let rest = &row[at + 1..];
-                let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-                if digits > 0 && rest.as_bytes().get(digits) == Some(&b':') {
-                    return Some(&row[..at]);
-                }
-            }
-            None
-        }
-        assert_eq!(match_file(&found.rows[0]), None, "{}", found.rows[0]);
-        assert_eq!(
-            match_file(&found.rows[1]),
-            Some("a.txt"),
-            "{}",
-            found.rows[1]
-        );
-        assert_eq!(match_file(&found.rows[2]), None, "{}", found.rows[2]);
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
-    /// A cut context row names the road that prints *it* whole: the pattern
-    /// alone (`rg -n`) prints a match line and never a neighbour, so the marker
-    /// carries the window — `rg -n -C 2` — and a model sent to the wrong road
-    /// would come back without the line it asked to see.
-    #[test]
-    fn a_cut_context_row_names_the_context_road() {
-        let ws = temp_workspace("search-context-cut");
-        let long = format!("{}NEEDLE", "x".repeat(2 * MATCH_LINE_CAP));
-        fs::write(ws.root().join("a.txt"), format!("{long}\nNEEDLE\n")).unwrap();
-        let found = ws.search("^NEEDLE$", "a.txt", 10, 1).unwrap();
-        assert!(
-            found.rows[0].contains("`rg -n -C 1`"),
-            "the neighbour's road is its window: {:?}",
-            found.rows
-        );
-        assert_eq!(found.rows[1], "a.txt:2: NEEDLE");
-        // A match row's cut still names the plain road, unchanged.
-        let long_match = format!("NEEDLE{}", "x".repeat(2 * MATCH_LINE_CAP));
-        fs::write(ws.root().join("b.txt"), format!("{long_match}\n")).unwrap();
-        let found = ws.search("NEEDLE", "b.txt", 10, 0).unwrap();
-        assert!(
-            found.rows[0].contains("`rg -n`") && !found.rows[0].contains("-C"),
-            "a match row's marker is the one it has always carried: {:?}",
-            found.rows
-        );
-        let _ = fs::remove_dir_all(ws.root());
-    }
-
     /// `usages`' walk: a word at a boundary and never a substring, grouped by
-    /// file with the declaration-looking rows first — and it is the *search's*
+    /// file with the declaration-looking rows first — and it is the *listing's*
     /// walk, so build output and mush's own state contribute no row, and the
     /// counters carry what the walk would not read instead of dropping it
     /// silently.
@@ -5444,7 +4699,7 @@ mod tests {
         fs::write(ws.root().join(".mush/gate.log"), "held\n").unwrap();
         fs::write(ws.root().join("blob.bin"), b"held\0\0").unwrap();
         // A name the model's road cannot carry: a row under it would be a dead
-        // end, so the file is counted and not searched.
+        // end, so the file is counted and not walked.
         fs::write(ws.root().join("bad\nname.txt"), "held\n").unwrap();
 
         let found = ws.usages("held", 100).unwrap();
@@ -5540,8 +4795,7 @@ mod tests {
     /// A UTF-8 BOM is a signature, not a character: the roads that show a file
     /// read past it, so a `.cs` or `.ps1` a Windows editor wrote is outlined
     /// from the declarations it spells instead of being missed on its first
-    /// line. The byte roads keep it — the edit read returns the file whole,
-    /// and a search line is the file's own bytes (finding B8).
+    /// line. The byte roads keep it — the edit read returns the file whole.
     #[test]
     fn a_bom_is_a_signature_and_the_reader_roads_read_past_it() {
         let ws = temp_workspace("bom");
@@ -5571,12 +4825,6 @@ mod tests {
 
         // The byte roads keep every byte.
         assert!(ws.read_file("bom.rs").unwrap().starts_with('\u{feff}'));
-        let searched = ws.search("held", "bom.rs", 10, 0).unwrap();
-        assert!(
-            searched.rows[0].starts_with("bom.rs:1: \u{feff}fn held() {}"),
-            "{:?}",
-            searched.rows
-        );
 
         // A file that is nothing but a signature holds no text: the readers
         // say so, and the edit road still hands back the three bytes.
@@ -5652,38 +4900,22 @@ mod tests {
         assert_eq!(ending.groups.len(), 1);
         assert_eq!(ending.groups[0].file, "lone.txt");
 
-        // The search road is the bytes road: it shows the lines as the file
-        // holds them, ending and all (`text::file_lines`, finding B8).
-        assert_eq!(
-            ws.search("held", "crlf.txt", 10, 0).unwrap().rows,
-            vec!["crlf.txt:1: held\r", "crlf.txt:2: held\r"]
-        );
-        assert_eq!(
-            ws.search("held", "pair.txt", 10, 0).unwrap().rows,
-            vec!["pair.txt:1: held", "pair.txt:2: \rheld"],
-            "a `\\n\\r` pair leaves the `\\r` at the head of the next line"
-        );
-        assert_eq!(
-            ws.search("held", "final.txt", 10, 0).unwrap().rows,
-            vec!["final.txt:1: held"],
-            "a last line without a line feed is a line"
-        );
         let _ = fs::remove_dir_all(ws.root());
     }
 
     /// One minified line is one row and not a result: the usage row is cut at
     /// the outline's width with the cut said, the outline answers inside the
-    /// cap it was given, and a file past [`SEARCH_FILE_CAP`] is skipped by the
+    /// cap it was given, and a file past [`WALK_FILE_CAP`] is skipped by the
     /// walk that has one — counted, not silently dropped.
     #[test]
-    fn one_giant_line_is_cut_by_every_reader_and_past_the_search_cap_is_skipped() {
+    fn one_giant_line_is_cut_by_every_reader_and_past_the_walk_cap_is_skipped() {
         let ws = temp_workspace("giant-line");
         let giant = format!("fn held() {{ let x = \"{}\"; }}", "x".repeat(200_000));
         fs::write(ws.root().join("giant.rs"), format!("{giant}\n")).unwrap();
-        let too_big = format!("held \"{}\";", "x".repeat(SEARCH_FILE_CAP as usize));
+        let too_big = format!("held \"{}\";", "x".repeat(WALK_FILE_CAP as usize));
         fs::write(ws.root().join("big.txt"), format!("{too_big}\n")).unwrap();
         assert!(
-            too_big.len() as u64 > SEARCH_FILE_CAP,
+            too_big.len() as u64 > WALK_FILE_CAP,
             "the second file is past the cap"
         );
 
@@ -5707,10 +4939,6 @@ mod tests {
         assert!(giant.starts_with(row.text.trim_end_matches('…')));
         assert_eq!(found.scanned, 1);
         assert_eq!(found.skipped, 1, "the cap is counted, not silent");
-        // The search road has the same cap and the same count.
-        let searched = ws.search("held", ".", 10, 0).unwrap();
-        assert_eq!(searched.rows.len(), 1);
-        assert_eq!(searched.skipped, 1);
 
         let rendered = ws.outline("giant.rs").unwrap().render(1_000, "");
         assert!(rendered.contains("1 definition"), "{rendered}");
@@ -5736,7 +4964,7 @@ mod tests {
         eprintln!("giant line: {elapsed:?}");
 
         // The fixture's shapes are the subject and they stay as they are — a
-        // 200 KB line and a 2 MB file past the search cap — so the timing
+        // 200 KB line and a 2 MB file past the walk cap — so the timing
         // guard is the single-file read road over the same shape at four times
         // the bytes: `ws.outline` over 800 KB against 200 KB. A reading is a
         // batch of twenty-five reads of the same file inside one timed region,
@@ -5815,9 +5043,6 @@ mod tests {
 
         let refused = ws.outline("mostly.txt").unwrap_err();
         assert!(refused.contains("binary"), "{refused}");
-        let found = ws.search("held", ".", 10, 0).unwrap();
-        assert!(found.rows.is_empty());
-        assert_eq!(found.skipped, 1);
 
         // The NUL-and-nothing-else shape is the same fact.
         fs::write(ws.root().join("fffe.bin"), b"\xff\xfe\x00").unwrap();
@@ -6116,7 +5341,7 @@ mod tests {
     /// The corpus no checkout has: a scratch root holding every shape a real
     /// file can hand a reader — minified lines, CRLF, a lone carriage return, a
     /// BOM, Latin-1 bytes, escape sequences, combining marks, a zero-width
-    /// joiner, a stray NUL, a file past the search cap, a hundred thousand
+    /// joiner, a stray NUL, a file past the walk cap, a hundred thousand
     /// short lines, an empty file and a blank one. The property test over both
     /// tools and five needles then asserts the invariants that must hold on all
     /// of them: every row names a line that really holds the word, every row is
@@ -6141,7 +5366,7 @@ mod tests {
             // file the walk could read, and every file in exactly one counter.
             let expected: usize = files
                 .iter()
-                .filter(|(_, bytes)| bytes.len() as u64 <= SEARCH_FILE_CAP && !bytes.contains(&0))
+                .filter(|(_, bytes)| bytes.len() as u64 <= WALK_FILE_CAP && !bytes.contains(&0))
                 .map(|(_, bytes)| crate::usages::rows(symbol, &reader_text(bytes)).len())
                 .sum();
             let whole = ws.usages(symbol, usize::MAX).unwrap();
@@ -6221,7 +5446,7 @@ mod tests {
 
     /// The corpus the property test walks, written into `ws`: the shapes a real
     /// workspace can hand a reader, from a file with no bytes to a file past
-    /// the search cap, each one returned with its bytes so the checks can read
+    /// the walk cap, each one returned with its bytes so the checks can read
     /// the same file the walk read.
     fn generated_corpus(ws: &Workspace) -> Vec<(String, Vec<u8>)> {
         let files: Vec<(String, Vec<u8>)> = vec![
@@ -6285,7 +5510,7 @@ mod tests {
             ("nul.bin".into(), b"held before\x00held after\n".to_vec()),
             (
                 "over_cap.txt".into(),
-                format!("held {}\n", "x".repeat(SEARCH_FILE_CAP as usize)).into_bytes(),
+                format!("held {}\n", "x".repeat(WALK_FILE_CAP as usize)).into_bytes(),
             ),
         ];
         for (name, bytes) in &files {
@@ -6531,9 +5756,8 @@ mod tests {
     /// A reader that stats a file before it reads it still bounds the read:
     /// [`read_bounded`] hands back at most `cap + 1` bytes, so a file that grew
     /// behind the stat is caught by the length rather than loaded whole. This
-    /// is the bound `whole_read` and `image_at` keep, and the one `search`'s
-    /// read kept only from the stat (finding: the drift the dedup report named
-    /// at workspace.rs:1068 vs :509, :878).
+    /// is the bound `whole_read`, `image_at` and the usages walk keep (finding:
+    /// the drift the dedup report named at workspace.rs:1068 vs :509, :878).
     #[test]
     fn a_bounded_read_stops_at_the_cap() {
         let ws = temp_workspace("read-bounded");
@@ -6554,9 +5778,9 @@ mod tests {
     /// offset, the encoding problem and the road that can still change it
     /// (`iconv` through `run_command`) — every byte would otherwise be rewritten
     /// as U+FFFD in the lines the model never touched (finding B6, measured on
-    /// `caf\xe9 = 1\nna\xefve = 2\n`). The window and search roads keep showing
-    /// the same file lossily on purpose: a shown read is not a written one, and
-    /// a refusal there would hide the file from the only tools that can diagnose
+    /// `caf\xe9 = 1\nna\xefve = 2\n`). The window road keeps showing the same
+    /// file lossily on purpose: a shown read is not a written one, and a
+    /// refusal there would hide the file from the only tool that can diagnose
     /// it.
     #[test]
     fn a_non_utf8_file_is_refused_whole_and_shown_in_a_window() {
@@ -6588,15 +5812,6 @@ mod tests {
         assert!(
             shown.starts_with("caf\u{fffd} = 1\nna\u{fffd}ve = 2"),
             "the window still shows the file, lossily: {shown}"
-        );
-        let found = ws.search("caf", "", 10, 0).unwrap();
-        assert!(
-            found
-                .rows
-                .iter()
-                .any(|line| line.starts_with("latin.txt:1:")),
-            "search still searches it, lossily: {:?}",
-            found.rows
         );
 
         // The positive twin: valid UTF-8 with multi-byte characters reads whole.

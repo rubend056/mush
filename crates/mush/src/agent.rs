@@ -31,7 +31,7 @@ use mush_core::transcript::{
     trim_target, COMPACT_INSTRUCTION, COMPACT_REPLY_TOKENS,
 };
 use mush_core::usages::FileUsages;
-use mush_core::workspace::{truncate_for_model, LineCount, READ_FILE_CAP, SEARCH_FILE_CAP};
+use mush_core::workspace::{truncate_for_model, LineCount, READ_FILE_CAP, WALK_FILE_CAP};
 use mush_core::{prompt, tools, Config, Image, Message, Workspace, CMD_TIMEOUT_SECS};
 
 use crate::app::{
@@ -5070,7 +5070,6 @@ fn exec_tool(
         ToolName::Outline => outline_tool(actor, state, args),
         ToolName::WriteFile => write_tool(actor, args),
         ToolName::ListFiles => list_tool(actor, state, args),
-        ToolName::Search => search_tool(actor, state, args),
         ToolName::Usages => usages_tool(actor, state, args),
     };
     answer.map_err(ToolError::Failed).map(ToolOutput::from)
@@ -6559,7 +6558,7 @@ fn outline_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<Strin
 ///
 /// Nothing caps `content`. The check this tool used to make was
 /// [`result_cap`]'s, and a result cap bounds what the model *reads back* — a
-/// command's output, a read's window, a listing, a search. A write's content is
+/// command's output, a read's window, a listing. A write's content is
 /// not a result: the bytes travelled in the tool call, so they are already in
 /// the transcript and in the request for this same turn, and refusing them
 /// would save the conversation nothing while costing a turn and the model's
@@ -6645,68 +6644,6 @@ fn list_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, 
     Ok(truncate_for_model(out, result_cap(actor, state)))
 }
 
-/// `search`: a regex in the workspace's text files.
-///
-/// `context` rides straight through to the walk, which owns the clamp, the two
-/// row shapes and the window merge ([`mush_core::workspace::Workspace::search`]
-/// argues all three); what this function owns is the argument read — a
-/// `context` that is not a whole number is refused like every other typed
-/// argument ([`tools::arg_usize`]) and never defaulted to 0, because a model
-/// that asked for neighbours and silently got none would read a match as a
-/// lonelier fact than it is.
-///
-/// The cap's note follows the unit the cap counts. With no context every row is
-/// a match, so the sentence is the one this tool has always written — `the
-/// first 200 matches` — and with a context the cap can cut a window's context
-/// line, so it says `rows`: the matches shown are then a floor the answer does
-/// not know, and a count of matches would be a number the answer cannot back.
-fn search_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, String> {
-    let pattern = tools::arg_string(args, "pattern")?;
-    let rel = tools::arg_path(args, "path")?;
-    let context = tools::arg_usize(args, "context", 0)?;
-    let found = actor.ws.search(&pattern, &rel, SEARCH_LIMIT, context)?;
-    let mut skipped = Vec::new();
-    if found.skipped > 0 {
-        skipped.push(skipped_note(found.skipped));
-    }
-    if found.unnamed > 0 {
-        skipped.push(unnamed_note(found.unnamed));
-    }
-    if found.rows.is_empty() {
-        // A miss that never opened every file is not a miss. "No match" is
-        // what a model reads as "it is not there", so the files the walk
-        // skipped are named along with the road to them.
-        let under = shown_path(&rel);
-        return Ok(if skipped.is_empty() {
-            format!("no match for `{pattern}` under {under}")
-        } else {
-            format!(
-                "no match for `{pattern}` under {under} — {}",
-                skipped.join("; ")
-            )
-        });
-    }
-    let mut out = found.rows.join("\n");
-    let mut notes = Vec::new();
-    if found.more {
-        notes.push(if context == 0 {
-            format!("the first {SEARCH_LIMIT} matches — narrow the pattern or the path")
-        } else {
-            format!("the first {SEARCH_LIMIT} rows — narrow the pattern, the path, or the context")
-        });
-    }
-    if found.skipped > 0 {
-        notes.push(skipped_note(found.skipped));
-    }
-    if found.unnamed > 0 {
-        notes.push(unnamed_note(found.unnamed));
-    }
-    if !notes.is_empty() {
-        out.push_str(&format!("\n[mush: {}]", notes.join("; ")));
-    }
-    Ok(truncate_for_model(out, result_cap(actor, state)))
-}
-
 /// `usages`: every line that mentions a symbol as a word, grouped by file with
 /// the declaration-looking line first.
 ///
@@ -6726,23 +6663,24 @@ fn search_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String
 /// from.
 ///
 /// A **miss** is the sentence the rule owes: it names how many files were read,
-/// and the `skipped_note`/`unnamed_note` sentences `search` uses — the same
-/// words from the same home — say what was not. "No usages" alone would read as
+/// and the `skipped_note`/`unnamed_note` sentences — one home for both numbers
+/// — say what was not. "No usages" alone would read as
 /// "the symbol is not here", which is the one claim a textual walk may never
 /// make.
 ///
 /// **No argument narrows the walk**, and that is a decision, not an omission.
-/// `path` would make this `search` with a different match; the question this
-/// tool exists to answer — who uses this? — is about the whole workspace, and a
-/// scoped question is `search`'s, which has the path and the pattern. There
-/// is no case knob because a symbol's spelling *is* the thing (`Write` and
-/// `write` are different names), and no `word` toggle because the word rule is
-/// the tool: turning it off is `search` by another name.
+/// `path` would make this a text search with a different match; the question
+/// this tool exists to answer — who uses this? — is about the whole workspace,
+/// and a scoped question is `run_command`'s (`rg -n -w`), which has the path
+/// and the pattern. There is no case knob because a symbol's spelling *is* the
+/// thing (`Write` and `write` are different names), and no `word` toggle
+/// because the word rule is the tool: turning it off is a text search by
+/// another name.
 ///
-/// The cap is [`SEARCH_LIMIT`]'s number, not a second policy: the unit differs
-/// (rows, grouped by file), the budget does not. The walk stops at the first row
-/// it cannot keep and the result says the road that shows the rest — `rg -n -w`
-/// spells the same boundary the rule does.
+/// The cap is [`USAGES_LIMIT`], sized to a readable result rather than a second
+/// policy: the unit differs (rows, grouped by file), the budget does not. The
+/// walk stops at the first row it cannot keep and the result says the road that
+/// shows the rest — `rg -n -w` spells the same boundary the rule does.
 fn usages_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, String> {
     let symbol = tools::arg_string(args, "symbol")?;
     let found = actor.ws.usages(&symbol, USAGES_LIMIT)?;
@@ -6839,11 +6777,11 @@ fn usages_group_header(group: &FileUsages) -> String {
     header
 }
 
-/// The files a search did not open, as a sentence. One function for both
+/// The files a walk did not open, as a sentence. One function for both
 /// numbers, because English will not take one: the note is not decoration — it
 /// is the difference between "the symbol is not here" and "I did not look".
 fn skipped_note(skipped: usize) -> String {
-    let cap = SEARCH_FILE_CAP / (1024 * 1024);
+    let cap = WALK_FILE_CAP / (1024 * 1024);
     if skipped == 1 {
         format!("1 file was skipped (binary or over {cap} MB); run_command (`rg`) reads it")
     } else {
@@ -6853,7 +6791,7 @@ fn skipped_note(skipped: usize) -> String {
     }
 }
 
-/// The files neither a listing nor a search could name, as a sentence. A name
+/// The files neither a listing nor a usages walk could name, as a sentence. A name
 /// the model cannot pass back to `read_file` is worse than absent when it is
 /// carried: it reads as a file and opens as nothing, and a match under it would
 /// be a dead end. So the name is not shown; the count is, and the shell is the
@@ -6868,13 +6806,11 @@ fn unnamed_note(unnamed: usize) -> String {
     }
 }
 
-/// How many files a listing names, how many matches a search returns, and how
-/// many rows a usages walk keeps, before saying there are more. Sized to a
-/// readable result rather than to the workspace: a listing is a map, not the
-/// territory, and the two row caps are one number because the unit differs (a
-/// hit line, a grouped usage row) while the budget does not.
+/// How many files a listing names and how many rows a usages walk keeps, before
+/// saying there are more. Sized to a readable result rather than to the
+/// workspace: a listing is a map, not the territory, and the cap is one number
+/// for both because the budget does not change with the unit.
 const LIST_LIMIT: usize = 400;
-const SEARCH_LIMIT: usize = 200;
 const USAGES_LIMIT: usize = 200;
 
 /// How a path argument is named back to the model: the workspace root has no
@@ -7175,8 +7111,8 @@ use crate::jobs::CMD_OUTPUT_LIMIT;
 
 /// The bytes one tool result may carry *now*.
 ///
-/// Every big-text road uses it — a command's output, a file read, a listing, a
-/// search — so a result is bounded by the context budget rather than by a fixed
+/// Every big-text road uses it — a command's output, a file read, a listing —
+/// so a result is bounded by the context budget rather than by a fixed
 /// number: `Config::cmd_cap` is the room a cut leaves between its stopping point
 /// and the ceiling (a fifth of what the history can hold, capped at `CMD_CAP`),
 /// and a result of a batch is additionally bounded by what is left of this
@@ -7591,7 +7527,7 @@ fn control_arg(args: &Value, text_columns: Option<usize>) -> Option<String> {
 /// columns a row can spare. The compact log reads the same arguments through the
 /// same field readers ([`path_arg`], [`command_arg`], [`brief_arg`],
 /// [`control_arg`]) but keeps the facts this reading cuts away — a read's
-/// window, a search's pattern — in [`digest`].
+/// window — in [`digest`].
 fn read_args(args: &Value) -> String {
     if let Some(path) = path_arg(args) {
         return path;
@@ -7652,7 +7588,7 @@ pub(crate) enum Count {
     Agents,
     /// Jobs it owns — the status listing's own count.
     Jobs,
-    /// Match lines a search printed.
+    /// Rows a usages answer printed.
     Hits,
     /// Names a listing printed.
     Files,
@@ -7769,8 +7705,8 @@ impl Measure {
 /// that are neither.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallFacts {
-    /// What the call asked for, in the tool's own shape — a read's window, a
-    /// search's pattern, the `cd` a shell line never needs, the output shaping
+    /// What the call asked for, in the tool's own shape — a read's window, the
+    /// `cd` a shell line never needs, the output shaping
     /// a human adds to a shell line to read it ([`strip_shaping`]), the flags a
     /// command ran under (a detached call and an exclusive one are different
     /// events), the title a spawn gave its child, and the one target a wait
@@ -7817,8 +7753,8 @@ pub struct CallFacts {
     /// painted under it** — the result's own text, row for row, in the same
     /// unfolded view — **except when it hoists one fact out of a payload too
     /// big to read at a glance**: a read's own total, which waits at the end of
-    /// a window's trailer; a listing's cap note; a search's counts, derived
-    /// from its match rows. Hoisting is a service — the fact is *collapsed* to
+    /// a window's trailer; a listing's cap note; a usages answer's declaration
+    /// sites, built from its group headers. Hoisting is a service — the fact is *collapsed* to
     /// the one row a reader wants — while repeating the sentence below you is
     /// noise, and the copy is the worse half of it because the payload says the
     /// sentence whole. The `control` aside was the plain case: `messaged agent
@@ -7895,8 +7831,8 @@ pub enum Tone {
 /// [`CallFacts::outcome`] — the verdict, at the arrow, in the tone's colour —
 /// and the [`CallFacts::measure`] — the payload's count and size, dim, at the
 /// pane's own right edge. A count belongs to the measure wherever the payload
-/// has one (a command's lines, a search's hits, a listing's names, an outline's
-/// definitions), and a *sentence* stays the verdict (`exit 3`, `3 hunks`,
+/// has one (a command's lines, a usages answer's hits, a listing's names, an
+/// outline's definitions), and a *sentence* stays the verdict (`exit 3`, `3 hunks`,
 /// `#185 done`, `2 agents · 1 job`). The tools whose results are sentences
 /// rather than payloads — `status`, `control`, `spawn_agent`, `wait` — have no
 /// measure at all, so the column is empty for them by content and not by
@@ -7907,8 +7843,8 @@ pub enum Tone {
 /// is all it has.
 ///
 /// **The details.** Each arm also fills [`CallFacts::details`] from the result's
-/// other own sentences — the files a search hit, the lines a command's stderr
-/// section holds, the total a read's trailer names. The readers live beside the
+/// other own sentences — a usages answer's declaration sites, the lines a
+/// command's stderr section holds, the total a read's trailer names. The readers live beside the
 /// outcome readers and read the same result, and each is one side of the one
 /// rule the field's own doc argues: an arm whose row is painted in the payload
 /// under it hoists a fact out of a body too big to read at a glance and says so
@@ -7943,10 +7879,6 @@ pub fn digest(name: ToolName, args: &Value, result: Option<&str>, root: &Path) -
         ToolName::ListFiles => {
             let (outcome, measure) = list_reading(ok);
             (path_ask(args, root), outcome, measure, list_details(ok))
-        }
-        ToolName::Search => {
-            let (outcome, measure) = search_reading(ok);
-            (search_ask(args, root), outcome, measure, search_details(ok))
         }
         ToolName::Usages => {
             let (outcome, measure) = usages_reading(ok);
@@ -8100,44 +8032,10 @@ fn read_ask(args: &Value, root: &Path) -> String {
     format!("{path}{range}").trim_start().to_string()
 }
 
-/// A search's ask: the pattern and where it looked — `"column_widths" in
-/// crates`. The pattern is quoted because it is a pattern and not a word of
-/// the ask; the path is dropped when the call named none, which is the root.
-///
-/// Nothing else qualifies the ask: case-insensitivity is `(?i)` inside the
-/// pattern, so the pattern shown is always the pattern matched, and the row
-/// carries no flag the call did not run under.
-///
-/// **The context is named, where the call asked for one** (`· context 2`): a
-/// windowed answer's payload holds a neighbour either side of every hit, and
-/// the row's own count is matches, so without the clause the ask of a windowed
-/// search and the ask of a bare one read alike. It is read from the call's own
-/// argument — the window the walk really ran under — and a call that asked for
-/// none (`context` absent, or zero) says nothing.
-fn search_ask(args: &Value, root: &Path) -> String {
-    let pattern = args
-        .get("pattern")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let path = workspace_path(&tools::arg_path(args, "path").unwrap_or_default(), root);
-    let ask = match (pattern.is_empty(), path.is_empty()) {
-        (true, _) => String::new(),
-        (false, true) => format!("\"{pattern}\""),
-        (false, false) => format!("\"{pattern}\" in {path}"),
-    };
-    let context = tools::arg_usize(args, "context", 0).unwrap_or(0);
-    if ask.is_empty() || context == 0 {
-        ask
-    } else {
-        format!("{ask} · context {context}")
-    }
-}
-
 /// A usages ask: the symbol alone, quoted — `"held"`, `"Type::method"`. There
 /// is no second argument to read: the walk is the workspace and the match is
 /// the rule, so nothing narrows the call. The quotes delimit a symbol that
-/// happens to be a phrase rather than a single word, the same way the search's
-/// pattern is quoted because it is not a word of the ask at all.
+/// happens to be a phrase rather than a single word.
 fn usages_ask(args: &Value) -> String {
     let symbol = args
         .get("symbol")
@@ -8717,62 +8615,14 @@ fn list_reading(ok: Option<&str>) -> (Option<CallOutcome>, Option<Measure>) {
     )
 }
 
-/// A search's reading: the match lines counted (`7 hits`) over the payload's
-/// bytes, `no match` as the miss's own sentence (the pattern and the path are
-/// already in the ask), and a `+` on a count whose walk stopped at the search
-/// cap.
-///
-/// The count is the payload's **match rows**, not its lines: with a `context`
-/// the payload carries a neighbour either side of a hit as `path-line- text`,
-/// and a window of two hits reads `2 hits` ([`search_hits`] owns the parse).
-///
-/// The *files* the hits landed in are not a clause here: the row's count is the
-/// payload's own and there is one of them, and the names are the details' job
-/// ([`search_details`]) — a second count beside the first read as a second
-/// payload.
-fn search_reading(ok: Option<&str>) -> (Option<CallOutcome>, Option<Measure>) {
-    let Some(text) = ok.map(str::trim_end) else {
-        return (None, None);
-    };
-    if text.starts_with("no match for `") {
-        return (
-            Some(CallOutcome {
-                text: "no match".to_string(),
-                tone: Tone::None,
-            }),
-            None,
-        );
-    }
-    let (hits, _) = search_hits(text);
-    if hits == 0 {
-        return (None, None);
-    }
-    let count = Count::Hits.label(hits);
-    // The answer is the first N rows whichever cap said so: the walk's own note
-    // (`[mush: the first 200 rows …]`) or the result cap's marker, which is the
-    // note a cut payload loses — it closes the answer the cut shortened, and
-    // the marker `truncate_for_model` appends is what is left of it. Both are
-    // read here for `command_reading`'s reason ([`output_trimmed`]): the number
-    // that read as the whole would be the one lie this column may not print.
-    let capped = text.contains("[mush: the first ") || text.contains("[mush: output truncated at ");
-    let count = if capped { trimmed(count) } else { count };
-    (
-        None,
-        Some(Measure {
-            count: Some(count),
-            size: Some(size_label(payload(text).len())),
-        }),
-    )
-}
-
 /// A usages reading: `12 hits in 4 files` as the verdict, `12 hits` and the
 /// payload's bytes as the measure, and `no usages` as the miss's own sentence
 /// (the symbol is already in the ask).
 ///
 /// The two counts are read back from the header [`usages_tool`] wrote — one
 /// sentence, one reader, so they cannot drift. The file count is the fact a
-/// search's row has no room for (its measure counts hits alone) and the reason
-/// the two read differently: a usage row is only half the answer without the
+/// measure that counts hits alone has no room for and the reason the two read
+/// differently: a usage row is only half the answer without the
 /// file it sits in, and the header already knows both numbers. The bytes are
 /// the payload's own, the same size every other payload measure weighs, and a
 /// walk that stopped at the cap wears the `+` on both counts (`200+ hits in
@@ -8796,8 +8646,8 @@ fn usages_reading(ok: Option<&str>) -> (Option<CallOutcome>, Option<Measure>) {
     };
     // A walk that stopped at the cap showed the first hits and the first files
     // and no more; both counts are floors then, and the `+` is the one mark
-    // that keeps a floor from reading as the whole — the same mark a capped
-    // search's measure wears (`trimmed`). The note that says so survived the
+    // that keeps a floor from reading as the whole — the same mark `trimmed`
+    // gives every capped count. The note that says so survived the
     // cut, because `usages_tool` reserves its room before the rows are spent.
     let capped = text.contains("[mush: the first ");
     let (hits, files) = (Count::Hits.label(hits), Count::Files.label(files));
@@ -8840,42 +8690,11 @@ fn usages_counts(text: &str) -> Option<(usize, usize)> {
     Some((hits, files))
 }
 
-/// A search's details: which files the hits landed in — the fact a counted
-/// outcome cannot carry, and the first thing a reader wants before opening one.
-/// A miss has no names to give, and a hit line the reader cannot name a file
-/// from (a line the cap cut mid-match) is not a file to invent.
-///
-/// The names come off the payload's **match rows**, one reading with the count
-/// above ([`search_hits`]): a context neighbour names no file of its own, and a
-/// neighbour whose text holds a `:12:` cannot be mistaken for a match row.
-///
-/// **A hoist**: the payload spells no total at all — the counts are derived
-/// from the match rows — and many rows collapse into the one row a reader wants
-/// before opening a file.
-fn search_details(ok: Option<&str>) -> Vec<String> {
-    let Some(text) = ok.map(str::trim_end) else {
-        return Vec::new();
-    };
-    if text.starts_with("no match for `") {
-        return Vec::new();
-    }
-    let (hits, files) = search_hits(text);
-    if hits == 0 || files.is_empty() {
-        return Vec::new();
-    }
-    vec![format!(
-        "{} in {}",
-        Count::Hits.label(hits),
-        files.join(", ")
-    )]
-}
-
 /// A usages result's details: where the symbol looks defined — one row,
 /// `declaration at src/a.rs:12`, or `declarations at a.rs:12, b.rs:7` when the
 /// walk found several. It is the summary the folded row cannot otherwise
-/// carry, the same job `search_details` does for the files a hit landed in; the
-/// group headers carry the per-file fact, and this is the whole answer in one
-/// line.
+/// carry; the group headers carry the per-file fact, and this is the whole
+/// answer in one line.
 ///
 /// **A hoist**: a group header spells its declaration only as `at 12`, so the
 /// `file:line` pair this row builds out of the headers is a fact the payload
@@ -8922,89 +8741,6 @@ fn usages_details(ok: Option<&str>) -> Vec<String> {
         "declarations"
     };
     vec![format!("{noun} at {}", found.join(", "))]
-}
-
-/// The hits and the distinct files of a search's payload, in one walk: a hit is
-/// one **match row**, and a file is one distinct path among them, in sorted
-/// order so two readings of the same result read the same.
-///
-/// A payload holds two row shapes ([`mush_core::workspace::Workspace::search`]):
-/// a match is `path:line: text` and a context neighbour is `path-line- text`.
-/// A row's own kind is the kind of its separator, and its separator is the
-/// leftmost one of either shape — so a neighbour is never counted as a hit, and
-/// a neighbour whose own text holds a `:12:` (a timestamp, a YAML `key: 12:`,
-/// a nested row) never names a file. The count is the matches the payload
-/// *shows*: the walk cap can cut a window, and then the `+` [`search_reading`]
-/// adds is the mark that says so, the same one a capped answer wears for the
-/// same reason.
-fn search_hits(text: &str) -> (usize, Vec<String>) {
-    let mut hits = 0;
-    let mut files: Vec<String> = Vec::new();
-    for row in payload(text).lines() {
-        if let Some((RowKind::Match, file)) = search_row(row) {
-            hits += 1;
-            files.push(file.to_string());
-        }
-    }
-    files.sort_unstable();
-    files.dedup();
-    (hits, files)
-}
-
-/// Which of a search row's two shapes the separator that ends its name is
-/// ([`search_row`]).
-enum RowKind {
-    Match,
-    Context,
-}
-
-/// A search row's kind and the file it names: `path:line: text` is
-/// `(Match, "path")` and `path-line- text` is `(Context, "path")`.
-///
-/// The separator is the **leftmost** one of either shape — not the last, and
-/// not the first of one shape — because a path may hold a colon and a row's own
-/// text may hold every shape there is: `covid-19-data.csv:3: x` is a match
-/// whose name holds `-19-`, `a.rs:1: b.rs:2: c` is a match whose own text looks
-/// like a row, and `notes.md-4- notes-2- see log:12: boom` is a neighbour whose
-/// text holds both an `-2- ` and a `:12:`. What precedes the row's separator is
-/// the name and nothing else; what follows it is text, and no text is ever read
-/// as either.
-///
-/// A candidate separator is only one when it is *closed* the way the walk
-/// closes it: a line number between the two separator bytes, and then a space
-/// — `:12: `, `-12- ` — or the payload's end, where [`payload`] trimmed an
-/// empty row's tail. The closing byte is a fact the walk always writes, and
-/// requiring it is what keeps a *name* that holds a `:12:` from reading as a
-/// row: without it the reader would take a position the walk never wrote a
-/// separator at.
-///
-/// The cost is a **name** that itself holds a whole *closed* separator before
-/// the walk's own: a file named `a-2- b.rs` reads as a neighbour of `a`, and
-/// one named `a:12: b.rs` as a match of `a`. A name holding the old reader's
-/// `:12:` is read correctly now — the closing space is a fact the walk writes,
-/// and requiring it narrows the guess to names that hold the shape *and* the
-/// space. The corpus in `a_windowed_search_is_read_by_its_match_rows` pins the
-/// boundary from both sides.
-fn search_row(line: &str) -> Option<(RowKind, &str)> {
-    for (at, byte) in line.bytes().enumerate() {
-        let (kind, closes) = match byte {
-            b':' => (RowKind::Match, b':'),
-            b'-' => (RowKind::Context, b'-'),
-            _ => continue,
-        };
-        let rest = &line[at + 1..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || rest.as_bytes().get(digits) != Some(&closes) {
-            continue;
-        }
-        // The byte the walk writes behind the closing separator: a space, or
-        // nothing at all where `payload` trimmed an empty row's own tail.
-        if !matches!(rest.as_bytes().get(digits + 1), None | Some(b' ')) {
-            continue;
-        }
-        return Some((kind, &line[..at]));
-    }
-    None
 }
 
 /// A command's reading: the verdict its end note gives — `exit 3`, `5s`,
@@ -9577,16 +9313,6 @@ mod tests {
                 &["more than 400 files — list a narrower path"],
             ),
             (
-                ToolName::Search,
-                json!({"pattern": "column_widths", "path": "crates"}),
-                "crates/a.rs:1: let column_widths = 1;\ncrates/a.rs:2: let it be 2;\n\
-                 crates/b.rs:9: let column_widths = 3;",
-                "\"column_widths\" in crates",
-                None,
-                Some((Some("3 hits"), Some("103B"))),
-                &["3 hits in crates/a.rs, crates/b.rs"],
-            ),
-            (
                 ToolName::Usages,
                 json!({"symbol": "held"}),
                 "usages of `held` — 3 hits in 2 files (textual, word-boundary matching — not a \
@@ -9594,7 +9320,7 @@ mod tests {
                  held(x: &str) -> bool {\n  40  let held = true;\ncrates/b.rs — 1 hit\n  7  held(&x);",
                 "\"held\"",
                 // The verdict is the header's own two counts — the file count
-                // a search row has no room for — and the measure counts the
+                // its measure has no room for — and the measure counts the
                 // hits it spans.
                 Some(("3 hits in 2 files", Tone::None)),
                 Some((Some("3 hits"), Some("236B"))),
@@ -9700,10 +9426,10 @@ mod tests {
 
     /// The arms allowed to add a row whose fact the payload also holds, with the
     /// reason each is news rather than a second copy of the sentence below it
-    /// ([`CallFacts::details`]'s rule). Six tools hoist and the other six say
+    /// ([`CallFacts::details`]'s rule). Five tools hoist and the other six say
     /// nothing, and the split is the rule's own: a row that *collapses* what the
     /// payload spreads out — a window's total, a capped walk's number, a
-    /// search's counts — is a service, while a row that respells one payload row
+    /// usages answer's declaration sites — is a service, while a row that respells one payload row
     /// is the copy the rule refuses.
     const HOISTS: &[(ToolName, &str)] = &[
         (
@@ -9713,10 +9439,6 @@ mod tests {
         (
             ToolName::ListFiles,
             "a capped walk's note is the payload's last row; the row names the number it stopped at and the road around it",
-        ),
-        (
-            ToolName::Search,
-            "the payload spells no total; the counts are derived from the match rows and collapse them into one row",
         ),
         (
             ToolName::Usages,
@@ -9969,8 +9691,8 @@ mod tests {
     }
 
     /// The ask names what the call was narrowed to: a wait's one target, the
-    /// title a spawn gave its child, a search's path and a command's two flags
-    /// — the facts a bare mark would have swallowed. All four ride the ask and
+    /// title a spawn gave its child, a usage symbol and a command's two flags
+    /// — the facts a bare mark would have swallowed. They ride the ask and
     /// nothing else, so the row is the only place they are read.
     #[test]
     fn the_ask_names_what_the_call_was_narrowed_to() {
@@ -9987,13 +9709,6 @@ mod tests {
         assert_eq!(ask(ToolName::SpawnAgent, brief), "table layout");
         let untitled = json!({"brief": "table layout fixes\nand then some"});
         assert_eq!(ask(ToolName::SpawnAgent, untitled), "table layout fixes");
-        // A search's pattern is the whole match: case-insensitivity is `(?i)`
-        // inside it, so the pattern shown is always the pattern matched, and
-        // only the path qualifies the ask.
-        let folded = json!({"pattern": "(?i)needle"});
-        assert_eq!(ask(ToolName::Search, folded), "\"(?i)needle\"");
-        let scoped = json!({"pattern": "(?i)needle", "path": "crates"});
-        assert_eq!(ask(ToolName::Search, scoped), "\"(?i)needle\" in crates");
         // A usages symbol is the whole call: the walk is the workspace and the
         // match is the rule, so nothing rides the ask but the quoted word —
         // quoted even when it is one word, so a phrase reads as one piece.
@@ -10018,7 +9733,7 @@ mod tests {
     }
 
     /// An outline with nothing to sketch is a fact, not a failure: the sentence
-    /// is the reader's own, its tone is the none-verdict a search miss wears,
+    /// is the reader's own, its tone is the none-verdict a usages miss wears,
     /// and there is no detail row to invent.
     #[test]
     fn an_outline_with_nothing_to_sketch_is_not_a_failure() {
@@ -10050,8 +9765,8 @@ mod tests {
         }
     }
 
-    /// A capped usages walk's counts are floors, and the row says so the way a
-    /// capped search's measure does: both numbers wear the `+`, because both
+    /// A capped usages walk's counts are floors, and the row says so the way any
+    /// capped payload's measure does: both numbers wear the `+`, because both
     /// the hits and the files they were shown in are the first the cap paid
     /// for. The cap note is the reader's witness — one sentence, one reader.
     #[test]
@@ -10161,13 +9876,6 @@ mod tests {
             details(ToolName::RunCommand, json!({}), "out\n[exit 0]"),
             Vec::<String>::new()
         );
-        // A search that missed names no file to hit.
-        assert!(details(
-            ToolName::Search,
-            json!({}),
-            "no match for `x` under the workspace root"
-        )
-        .is_empty());
         // A usages miss has no declaration to name, and a hit whose files
         // hold no declaration-looking row leaves the list empty rather than
         // inventing one.
@@ -10644,12 +10352,12 @@ mod tests {
         );
         assert_eq!(facts.ask, "src/main.rs", "the escape sequence goes whole");
         let facts = digest(
-            ToolName::Search,
-            &json!({"pattern": "a\u{1b}[2Jb", "path": "x\u{7}y"}),
+            ToolName::Usages,
+            &json!({"symbol": "a\u{1b}[2Jb\u{7}"}),
             None,
             Path::new("/w"),
         );
-        assert_eq!(facts.ask, "\"ab\" in xy");
+        assert_eq!(facts.ask, "\"ab\"");
     }
 
     /// [`call_digest`] is the raw-text road a transcript takes: the name and the
@@ -14677,9 +14385,10 @@ mod tests {
     }
 
     /// The regression the file tools exist for: a sibling holds the machine and
-    /// every command is refused — while reading, listing, searching and writing
-    /// keep working. Before these tools came back, an agent in this state could
-    /// not read a file, list a directory, or create one: it could only wait.
+    /// every command is refused — while reading, listing, outlining, usages and
+    /// writing keep working. Before these tools came back, an agent in this
+    /// state could not read a file, list a directory, or create one: it could
+    /// only wait.
     #[test]
     fn the_file_tools_work_while_the_machine_is_held() {
         let (actor, _mailbox) = test_actor("beside-the-lock");
@@ -14700,8 +14409,6 @@ mod tests {
         );
         let listed = call(ToolName::ListFiles, json!({})).unwrap();
         assert!(listed.contains("src/lib.rs"), "{listed}");
-        let found = call(ToolName::Search, json!({ "pattern": "held" })).unwrap();
-        assert!(found.contains("src/lib.rs:1"), "{found}");
         let used = call(ToolName::Usages, json!({ "symbol": "held" })).unwrap();
         assert!(
             used.contains("src/lib.rs — 1 hit; declaration at 1"),
@@ -15395,12 +15102,12 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// `list_files` and `search` read the same walk: build output and VCS
-    /// metadata are skipped, hidden files are not, and a search says where a
-    /// line is with one `path:line: text` row per match.
+    /// `list_files` walks the workspace: build output and VCS metadata are
+    /// skipped, hidden files are not, and a path that names a file lists that
+    /// file rather than claiming the directory the model did not name is empty.
     #[test]
-    fn list_files_and_search_read_the_workspace() {
-        let (actor, _mailbox) = test_actor("list-and-search");
+    fn list_files_reads_the_workspace() {
+        let (actor, _mailbox) = test_actor("list-files");
         fs::create_dir_all(actor.ws.root().join("target/debug")).unwrap();
         fs::create_dir_all(actor.ws.root().join("src")).unwrap();
         fs::write(actor.ws.root().join("target/debug/junk"), "needle\n").unwrap();
@@ -15433,321 +15140,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sub, "src/lib.rs\nsrc/other.rs", "{sub}");
-
-        let found = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "needle" }),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(found, "src/lib.rs:1: fn needle() {}", "{found}");
-
-        let any_case = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "(?i)needle" }),
-            &cancel,
-        )
-        .unwrap();
-        assert!(
-            any_case.contains("src/other.rs:1: // NEEDLE here"),
-            "{any_case}"
-        );
-        assert!(
-            !any_case.contains("target/"),
-            "build output is not workspace text: {any_case}"
-        );
-
-        // A pattern the engine refuses is a failure the model can fix, not a
-        // miss: the engine's own words come back as the tool error.
-        let bad = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "needle(" }),
-            &cancel,
-        )
-        .unwrap_err();
-        assert!(
-            bad.text().contains("found open group without closing ')'"),
-            "{}",
-            bad.text()
-        );
-
-        let none = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "nothing-like-this" }),
-            &cancel,
-        )
-        .unwrap();
-        assert!(none.contains("no match"), "{none}");
-        assert!(none.contains("workspace root"), "{none}");
-
-        // Searching one named file searches that file.
-        let inside = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "needle", "path": "src/lib.rs" }),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(inside, "src/lib.rs:1: fn needle() {}", "{inside}");
         let _ = fs::remove_dir_all(actor.ws.root());
-    }
-
-    /// `search`'s `context` argument reaches the walk: a match with `context =
-    /// 2` comes back as `path-line- text` neighbours around the `path:line:
-    /// text` match, absent and zero are the old one-row answer, and a `context`
-    /// that is not a whole number is refused like every other typed argument
-    /// rather than defaulted to 0 — silently showing no neighbours would answer
-    /// a question the model did not ask.
-    #[test]
-    fn a_search_context_reaches_the_walk_and_a_non_number_is_refused() {
-        let (actor, _mailbox) = test_actor("search-context");
-        fs::create_dir_all(actor.ws.root().join("src")).unwrap();
-        fs::write(
-            actor.ws.root().join("src/a.rs"),
-            "one\ntwo\nthree\nNEEDLE\nfive\nsix\nseven\n",
-        )
-        .unwrap();
-        let mut state = ActorState::default();
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        let found = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "NEEDLE", "context": 2 }),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(
-            found,
-            "src/a.rs-2- two\nsrc/a.rs-3- three\nsrc/a.rs:4: NEEDLE\nsrc/a.rs-5- five\n\
-             src/a.rs-6- six",
-            "{found}"
-        );
-
-        // Absent and zero are the same answer, and it is the one this tool has
-        // always given.
-        let none = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "NEEDLE" }),
-            &cancel,
-        )
-        .unwrap();
-        assert_eq!(none, "src/a.rs:4: NEEDLE", "{none}");
-
-        // A wrong type is refused, not defaulted: `"two"` is not a number of
-        // lines, and the sentence names the argument the model has to fix.
-        let refused = exec_tool(
-            &actor,
-            &mut state,
-            ToolName::Search,
-            &json!({ "pattern": "NEEDLE", "context": "two" }),
-            &cancel,
-        )
-        .unwrap_err();
-        assert!(
-            refused.text().contains("`context` must be a whole number"),
-            "{}",
-            refused.text()
-        );
-        let _ = fs::remove_dir_all(actor.ws.root());
-    }
-
-    /// The digest reads a windowed search by its **match rows**: a `context`
-    /// neighbour is neither a hit nor a file, however its own text is spelled,
-    /// and neither reading — the measure or the details row — may be fooled by
-    /// one. The corpus is every row shape that has fooled a reader, through the
-    /// real walk and the real tool: each payload is asserted whole, and the
-    /// digest's ask, count and details follow it ([`search_hits`] is the one
-    /// reader both readings use).
-    ///
-    /// The last case is the other half of the rule: `context = 0` is still the
-    /// one-row answer this tool has always given, byte for byte, and its ask
-    /// names no window.
-    #[test]
-    fn a_windowed_search_is_read_by_its_match_rows() {
-        let (actor, _mailbox) = test_actor("search-rows");
-        let root = actor.ws.root().to_path_buf();
-        let write = |rel: &str, text: &str| fs::write(root.join(rel), text).unwrap();
-        // A path holding `-digits-`: `-19-` is not a neighbour's separator,
-        // because the walk's own closes with a space.
-        write("covid-19-data.csv", "a\nb\nx\n");
-        // A path holding `-digits-` and a dot: `-4.` is not one either.
-        write("webpack-4.config.js", "a\nb\nc\nd\ne\nf\ng\nh\ny\n");
-        // A neighbour whose own text holds an `-2- ` and a `:12:` (a log line),
-        // and a last neighbour that is empty after its separator — the row the
-        // payload's own trim leaves without its trailing space.
-        write("notes.md", "alpha\nnotes-2- see log:12: boom\nNEEDLE\n\n");
-        // The same empty neighbour *mid-payload*, where its separator keeps the
-        // space the walk writes.
-        write("gap.rs", "NEEDLE\n\nNEEDLE\n");
-        // A match whose own text looks like a row: its `b.rs:2:` is text, not a
-        // second separator.
-        write("a.rs", "b.rs:2: c\nnothing\n");
-        // A path that holds a colon.
-        write("weird:name.rs", "a\nb\nc\nx\n");
-        fs::create_dir_all(root.join("src")).unwrap();
-        // The root search's rows carry a path with a slash.
-        write("src/a.rs", "one\ntwo\nthree\n");
-        let mut state = ActorState::default();
-        let cancel = Arc::new(AtomicBool::new(false));
-
-        // (the call, the payload the model reads, its ask, the hits, the files)
-        let cases: Vec<(Value, &str, &str, &str, &[&str])> = vec![
-            (
-                json!({ "pattern": "x", "path": "covid-19-data.csv", "context": 1 }),
-                "covid-19-data.csv-2- b\ncovid-19-data.csv:3: x",
-                "\"x\" in covid-19-data.csv · context 1",
-                "1 hit",
-                &["covid-19-data.csv"],
-            ),
-            (
-                json!({ "pattern": "y", "path": "webpack-4.config.js", "context": 1 }),
-                "webpack-4.config.js-8- h\nwebpack-4.config.js:9: y",
-                "\"y\" in webpack-4.config.js · context 1",
-                "1 hit",
-                &["webpack-4.config.js"],
-            ),
-            (
-                json!({ "pattern": "NEEDLE", "path": "notes.md", "context": 2 }),
-                "notes.md-1- alpha\nnotes.md-2- notes-2- see log:12: boom\nnotes.md:3: NEEDLE\n\
-                 notes.md-4- ",
-                "\"NEEDLE\" in notes.md · context 2",
-                "1 hit",
-                &["notes.md"],
-            ),
-            (
-                json!({ "pattern": "NEEDLE", "path": "gap.rs", "context": 1 }),
-                "gap.rs:1: NEEDLE\ngap.rs-2- \ngap.rs:3: NEEDLE",
-                "\"NEEDLE\" in gap.rs · context 1",
-                "2 hits",
-                &["gap.rs"],
-            ),
-            (
-                json!({ "pattern": "c", "path": "a.rs", "context": 1 }),
-                "a.rs:1: b.rs:2: c\na.rs-2- nothing",
-                "\"c\" in a.rs · context 1",
-                "1 hit",
-                &["a.rs"],
-            ),
-            (
-                json!({ "pattern": "x", "path": "weird:name.rs", "context": 1 }),
-                "weird:name.rs-3- c\nweird:name.rs:4: x",
-                "\"x\" in weird:name.rs · context 1",
-                "1 hit",
-                &["weird:name.rs"],
-            ),
-            (
-                json!({ "pattern": "three", "context": 1 }),
-                "src/a.rs-2- two\nsrc/a.rs:3: three",
-                "\"three\" · context 1",
-                "1 hit",
-                &["src/a.rs"],
-            ),
-            (
-                json!({ "pattern": "x", "path": "covid-19-data.csv", "context": 0 }),
-                "covid-19-data.csv:3: x",
-                "\"x\" in covid-19-data.csv",
-                "1 hit",
-                &["covid-19-data.csv"],
-            ),
-        ];
-        for (args, payload, ask, count, files) in cases {
-            let found = exec_tool(&actor, &mut state, ToolName::Search, &args, &cancel).unwrap();
-            assert_eq!(found, payload, "the payload of {args}");
-            let facts = digest(ToolName::Search, &args, Some(&found), &root);
-            assert_eq!(facts.ask, ask, "the ask of {args}");
-            assert_eq!(
-                facts.outcome, None,
-                "a hit's count is the measure's, not a verdict: {args}"
-            );
-            assert_eq!(
-                facts.measure.and_then(|measure| measure.count),
-                Some(count.to_string()),
-                "the measure of {args}"
-            );
-            assert_eq!(
-                facts.details,
-                vec![format!("{count} in {}", files.join(", "))],
-                "the details of {args}"
-            );
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    /// A payload's own notes and a cut tail are not rows: the walk cap's note
-    /// is mush talking, and a row the result cap left without its separator is
-    /// not a match row the reader can back. Either cap makes the shown matches
-    /// a floor, and the `+` says so — the walk's own note, or the marker
-    /// `truncate_for_model` appends where the cut took that note away.
-    #[test]
-    fn a_search_count_is_its_match_rows_and_a_floor_when_a_cap_cut_them() {
-        // Two matches around three neighbours, the last an empty row the
-        // payload's own trim left without its space.
-        assert_eq!(
-            search_hits("a.rs:1: one\na.rs-2- two\na.rs:3: three\na.rs-4- "),
-            (2, vec!["a.rs".to_string()])
-        );
-        // A neighbour whose text holds a `-2- ` and a `:12:` is a neighbour.
-        assert_eq!(
-            search_hits("notes.md-2- notes-2- see log:12: boom\nnotes.md:3: NEEDLE"),
-            (1, vec!["notes.md".to_string()])
-        );
-        // The walk's note is not a row, and a row the cut left mid-name names
-        // no file and counts no hit.
-        assert_eq!(
-            search_hits(
-                "a.rs:1: one\nb.rs-2- two\n[mush: the first 200 rows — narrow the pattern, the \
-                 path, or the context]"
-            ),
-            (1, vec!["a.rs".to_string()])
-        );
-        assert_eq!(
-            search_hits("a.rs:1: one\nc.rs:2"),
-            (1, vec!["a.rs".to_string()])
-        );
-        let count = |result: &str| {
-            digest(
-                ToolName::Search,
-                &json!({ "pattern": "x" }),
-                Some(result),
-                Path::new("/w"),
-            )
-            .measure
-            .and_then(|measure| measure.count)
-        };
-        assert_eq!(
-            count("a.rs:1: one\nb.rs-2- two"),
-            Some("1 hit".to_string()),
-            "an uncapped answer's count is the whole"
-        );
-        assert_eq!(
-            count(
-                "a.rs:1: one\nb.rs-2- two\n[mush: the first 200 rows — narrow the pattern, the \
-                 path, or the context]"
-            ),
-            Some("1+ hit".to_string()),
-            "the walk's note says the count is a floor"
-        );
-        assert_eq!(
-            count(
-                "a.rs:1: one\nb.rs-2- two\n[mush: output truncated at 16000 bytes — rerun it \
-                 narrower (rg, head, a smaller path) to see the rest]"
-            ),
-            Some("1+ hit".to_string()),
-            "a cut answer's own marker is the witness the note left behind"
-        );
     }
 
     /// A tool call whose arguments the model sent as something other than JSON
@@ -15892,50 +15285,6 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// A search that never opened a file must not answer "no match": a model
-    /// reads a miss as "the symbol is not there", and a file the walk skipped
-    /// is not evidence of absence. The count travels back with the matches,
-    /// singular and plural, and rides along even when something did match —
-    /// the list is then complete-looking but is not.
-    #[test]
-    fn a_search_says_which_files_it_never_opened() {
-        let (actor, _mailbox) = test_actor("search-skips");
-        // Past `SEARCH_FILE_CAP`, so the walk never opens it; and a binary one
-        // that contains the needle as plain bytes.
-        fs::write(
-            actor.ws.root().join("big.txt"),
-            format!("{}needle\n", "x".repeat(SEARCH_FILE_CAP as usize + 1)),
-        )
-        .unwrap();
-        fs::write(actor.ws.root().join("blob.bin"), b"needle\0\0").unwrap();
-        fs::write(actor.ws.root().join("small.txt"), "nothing here\n").unwrap();
-        let mut state = ActorState::default();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let mut search =
-            |args: Value| exec_tool(&actor, &mut state, ToolName::Search, &args, &cancel);
-
-        let miss = search(json!({ "pattern": "needle" })).unwrap();
-        assert!(
-            miss.contains("2 files were skipped (binary or over 2 MB)"),
-            "{miss}"
-        );
-        assert!(miss.contains("run_command"), "names the road: {miss}");
-
-        fs::remove_file(actor.ws.root().join("blob.bin")).unwrap();
-        let one = search(json!({ "pattern": "needle" })).unwrap();
-        assert!(
-            one.contains("1 file was skipped") && one.contains("reads it"),
-            "one file reads as one: {one}"
-        );
-
-        // A hit does not make the search complete: the skip still shows.
-        fs::write(actor.ws.root().join("small.txt"), "a needle\n").unwrap();
-        let hit = search(json!({ "pattern": "needle" })).unwrap();
-        assert!(hit.starts_with("small.txt:1: a needle"), "{hit}");
-        assert!(hit.contains("1 file was skipped"), "{hit}");
-        let _ = fs::remove_dir_all(actor.ws.root());
-    }
-
     /// `usages` through the tool's own door: the header counts the hits and the
     /// files and carries the rule's confession, each group names its file, its
     /// hits and the declaration-looking line, and that line's row is first —
@@ -16058,7 +15407,7 @@ mod tests {
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 
-    /// "Empty" and "not there" are different facts: a listing or a search of a
+    /// "Empty" and "not there" are different facts: a listing of a
     /// path that does not exist must not read as an empty one, and a `path`
     /// that is not a string must be refused rather than read as the root.
     #[test]
@@ -16072,27 +15421,15 @@ mod tests {
 
         let listed = call(ToolName::ListFiles, json!({ "path": "nope/deeper" })).unwrap_err();
         assert!(listed.text().contains("no such path"), "{}", listed.text());
-        let searched = call(
-            ToolName::Search,
-            json!({ "pattern": "x", "path": "nope/deeper" }),
-        )
-        .unwrap_err();
-        assert!(
-            searched.text().contains("no such path"),
-            "{}",
-            searched.text()
-        );
 
         // A number is not a path: silently listing the root would answer a
         // question the model did not ask.
-        for tool in [ToolName::ListFiles, ToolName::Search] {
-            let wrong = call(tool, json!({ "pattern": "x", "path": 7 })).unwrap_err();
-            assert!(
-                wrong.text().contains("must be a string"),
-                "{}",
-                wrong.text()
-            );
-        }
+        let wrong = call(ToolName::ListFiles, json!({ "path": 7 })).unwrap_err();
+        assert!(
+            wrong.text().contains("must be a string"),
+            "{}",
+            wrong.text()
+        );
         let _ = fs::remove_dir_all(actor.ws.root());
     }
 

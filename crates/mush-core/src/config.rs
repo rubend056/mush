@@ -598,12 +598,12 @@ pub(crate) fn host_of(url: &str) -> &str {
         .unwrap_or(after_scheme)
 }
 
-/// Tokens every request reserves for the tool schemas. The twelve schemas
-/// serialise to 8,363 bytes — ~8.4 kB, ~2.8 K tokens at the 3 bytes/token
+/// Tokens every request reserves for the tool schemas. The eleven schemas
+/// serialise to 7,268 bytes — ~7.3 kB, ~2.4 K tokens at the 3 bytes/token
 /// heuristic — against the bound `prompt`'s `schemas_fit_the_budget_reserve`
 /// test enforces (`SCHEMA_TOKENS * 3` = 9,000 bytes): the reserve rounds up, so
 /// the round number is the reserve and not the measurement, and the schemas have
-/// ~600 bytes of room before a growth is what moves the number.
+/// ~1.7 kB of room before a growth is what moves the number.
 ///
 /// The schemas are context paid on *every* request, so this is a real cost.
 /// Ownership keeps it down: the prompts carry how to work (the rules, the
@@ -614,8 +614,8 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// that the shell reads, lists and writes better than a bespoke tool; three of
 /// those tools are back, because that premise fails in two places the shell
 /// cannot reach — the machine lock refuses every `run_command` while a sibling
-/// holds it (finding H31), and a shell cannot carry an image — and `search`
-/// came with them. `edit_file` earned the other direction: its second,
+/// holds it (finding H31), and a shell cannot carry an image. `edit_file`
+/// earned the other direction: its second,
 /// top-level `old_string`/`new_string` shape is gone, which is where the schema
 /// and the code had drifted (H20 item 3). The third move is `wait`'s one
 /// optional `on`: between "block on everything I own" and `sleep` there was no
@@ -626,13 +626,12 @@ pub(crate) fn host_of(url: &str) -> &str {
 /// the window it wanted for the work, and one schema is what that road adds to
 /// every request. The fifth is `usages`: who mentions a symbol is the question
 /// before a rename, and its grouped, declaration-first answer — with a word
-/// rule that is Unicode where the engine's `\b` is ASCII — is a shape no other
-/// call produces; the twelfth schema took the payload past 2 500 tokens' worth
-/// of bytes, so the reserve moved rather than the call. The sixth change,
-/// `search`'s pattern becoming a regex with its limits and escape rule spelled,
-/// cost ~200 bytes and did not move the number: the measurement above is after
-/// it and still rounds up. The `schemas_fit_the_budget_reserve` test is what
-/// makes growth a decision rather than a silent drift.
+/// rule that keeps a Unicode identifier whole — is a shape no other call
+/// produces; that schema took the payload past 2 500 tokens' worth of bytes,
+/// so the reserve moved rather than the call. One schema has since gone: the
+/// shell's `rg` was the road the model already reached for, and a tool that
+/// only duplicated it was removed. The `schemas_fit_the_budget_reserve` test is
+/// what makes growth a decision rather than a silent drift.
 pub const SCHEMA_TOKENS: usize = 3_000;
 
 impl Config {
@@ -775,7 +774,7 @@ impl Config {
     }
 
     /// The one cap on the text a tool result may carry — a command's output, a
-    /// file read, a listing, a search. It scales with the window like a read
+    /// file read, a listing. It scales with the window like a read
     /// did: the room a cut leaves between its stopping point and the ceiling
     /// ([`Self::history_budget`] minus [`trim_target`]), floored at 512 bytes so
     /// a tiny window still gets an answer, and capped by [`CMD_CAP`] so a huge

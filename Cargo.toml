@@ -20,11 +20,6 @@ dirs = "6"
 # what the renderer actually paints.
 unicode-segmentation = "1"
 unicode-truncate = "1.1"
-# The search tool's engine, and deliberately the `regex` crate's
-# zero-dependency sibling: a measured +99 KB of release binary and +0.5 s of
-# build against +1.5 MB and +16.5 s, at the cost of the two syntax differences
-# the schema states (no `\p{…}`, ASCII `\w`/`\b`).
-regex-lite = "0.1"
 # The home config's format, and the reason it is this crate and not `toml`: a
 # save merges over the human's own file, so it must keep the comments, the
 # formatting and the keys a save does not state (`userconfig.rs`, finding C12).

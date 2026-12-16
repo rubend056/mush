@@ -6,7 +6,7 @@
 //! disk for as long as the job was allowed to live. The human asked for a gate
 //! that sees `find /` **even when a `cd` or a wrapper stands before it**. A
 //! walk of the whole filesystem is almost never the question being asked — the
-//! answer a model wants is inside the workspace, and `search`, `list_files` or
+//! answer a model wants is inside the workspace, and `rg`, `list_files` or
 //! `find .` are the roads to it — and the one thing it reliably produces is
 //! load on a disk every agent shares.
 //!
@@ -109,7 +109,7 @@ use std::path::{Component, Path, PathBuf};
 /// The refusal's one sentence: what was refused, why, the road that works, and
 /// what this guard actually is. One line, because it reaches the model as the
 /// command's own result.
-const REFUSAL: &str = "refusing a walk of the whole filesystem rooted at `/`: it thrashes the machine and is almost never the question being asked — search inside the workspace instead (`find . -name …`, or name the subtree), and `search`/`list_files` are the tools for a workspace question. This is a text guard, not a sandbox: a deliberately hidden command can still get through.";
+const REFUSAL: &str = "refusing a walk of the whole filesystem rooted at `/`: it thrashes the machine and is almost never the question being asked — search inside the workspace instead (`rg`, `find . -name …`, or name the subtree), and `list_files`/`usages` are the tools for a workspace question. This is a text guard, not a sandbox: a deliberately hidden command can still get through.";
 
 /// The refusal this command line owes before a shell is started for it, or
 /// `None` when it may run.
@@ -1439,7 +1439,7 @@ mod tests {
             "thrashes the machine",
             "almost never the question",
             "`find . -name",
-            "`search`/`list_files`",
+            "`list_files`/`usages`",
             "text guard, not a sandbox",
         ] {
             assert!(

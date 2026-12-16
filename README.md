@@ -60,20 +60,15 @@ the keymap and the commands.
 
 `Tab` moves between the **agents** tree and the **chat**, and `Ctrl-F` hands the
 focused one the whole screen — `Tab` switches which that is. Type in the message
-box and press `Enter`. The agent works the workspace through twelve tools: seven
+box and press `Enter`. The agent works the workspace through eleven tools: six
 touch the files (`edit_file` replaces exact text, because an exact-and-unique
 match is a safety property `sed -i` does not have; `read_file` reads a line
 window and works even while another agent holds the machine; `outline` sketches
 a file's declarations without spending the window on its text; `write_file`
 creates or replaces a whole file; `list_files` lists the files under a path, one
-per line; `search` (`pattern`, `path?`, `context?`) matches a Rust-flavoured
-regex, not a literal — a metacharacter meant literally is escaped
-(`foo\(bar\)`), `(?i)` is how case-insensitive is said, `\w`/`\b` and `(?i)`'s
-fold are ASCII-only (`é` does not match `É`), and there is no lookaround,
-backreference or `\p{…}` class — a match row is `path:line: text`, a context row
-`path-line- text`, grep's own shape; `usages` answers who mentions a symbol as a
-word, grouped by file), `run_command` is the shell for everything else (git,
-tests, builds), `spawn_agent` delegates, and `status`, `control` and `wait`
+per line; `usages` answers who mentions a symbol as a word, grouped by file),
+`run_command` is the shell for everything else (git, tests, builds, and `rg`
+for text search), `spawn_agent` delegates, and `status`, `control` and `wait`
 manage the agents and jobs it starts. The schemas are
 `crates/mush-core/src/prompt.rs`; the manual's §3 lists them.
 
@@ -212,7 +207,7 @@ each call takes and hands back is stated once: in the tool's own schema, and as
 the contract in the manual's §3. Subagents can spawn their own, to a bounded
 depth and with a live-agent budget on total fan-out (`MAX_DEPTH`, `MAX_AGENTS`,
 `crates/mush/src/agent.rs`); `spawn_agent` vanishes from a leaf's toolset, so a
-leaf keeps nine.
+leaf keeps ten.
 
 The root is an **orchestrator**: its job is the overview and the person in front
 of it — deciding what happens next, briefing the children, and reading what they

@@ -5058,8 +5058,8 @@ fn tail_rows(
 /// The file's own line numbers a *read's* payload wears, where the pane can
 /// prove the payload is the file's own lines: `<n>: ` on each payload row —
 /// `740: pub const IMAGE_FILE_CAP: u64 = 2 * 1024 * 1024;` under the block's
-/// `│ ` gutter — the shape `search` prints (`path:line: text`), so a row on
-/// the pane can be named, and the same shape `Ctrl-Y` copies.
+/// `│ ` gutter — so a row on the pane can be named, and the same shape
+/// `Ctrl-Y` copies.
 ///
 /// `None` is the common case and the safe one. A command's output has no file's
 /// lines to name, and the reads whose payload is *not* the file's lines are
@@ -10488,8 +10488,8 @@ mod tests {
     }
 
     /// The human's item 5: a *read's* payload wears the file's own line
-    /// numbers — `1408: alpha`, the shape `search` prints — and only where the
-    /// pane can prove the payload is a run of the file's lines. The window is
+    /// numbers — `1408: alpha` — and only where the pane can prove the payload
+    /// is a run of the file's lines. The window is
     /// the call's own `offset`, and the rules for saying nothing are the ones
     /// that matter, because a number that is wrong is worse than no number at
     /// all: an unbounded read is answered by the whole file *or* by its outline
@@ -10969,14 +10969,16 @@ mod tests {
                 args: r#"{"path":"src/text.rs","offset":5,"limit":3}"#,
                 result: Some("one\ntwo\nthree\n[mush: lines 5–7 of 812 — read on with offset=8]"),
             },
-            // Details: the files a search hit.
+            // Details: the declaration sites a usages answer names.
             Shape {
                 id: "m5",
-                tool: "search",
-                args: r#"{"pattern":"column_widths","path":"crates"}"#,
+                tool: "usages",
+                args: r#"{"symbol":"column_widths"}"#,
                 result: Some(
-                    "crates/a.rs:1: let column_widths = 1;\ncrates/a.rs:2: let it be 2;\n\
-                     crates/b.rs:9: let column_widths = 3;",
+                    "usages of `column_widths` — 3 hits in 2 files (textual, word-boundary \
+                     matching — not a compiler's answer)\n\ncrates/a.rs — 2 hits; declaration at \
+                     12\n  12  fn column_widths() {}\n  40  let column_widths = 1;\n\
+                     crates/b.rs — 1 hit\n  9  let column_widths = 2;",
                 ),
             },
             // Details: a listing the cap stopped.
@@ -11339,11 +11341,7 @@ mod tests {
                 "read_file",
                 r#"{"path":"text.rs","offset":1408,"limit":123}"#,
             ),
-            tool_call(
-                "c3",
-                "search",
-                r#"{"pattern":"column_widths","path":"crates"}"#,
-            ),
+            tool_call("c3", "usages", r#"{"symbol":"column_widths"}"#),
             tool_call(
                 "c4",
                 "edit_file",
@@ -11378,13 +11376,13 @@ mod tests {
             .collect();
         let window = window.trim_end();
         let read = format!("{window}\n[mush: lines 1408–1530 of 9000 — read on with offset=1531]");
-        let search = "crates/a.rs:1: let column_widths = 1;\n\
-             crates/a.rs:2: let column_widths = 2;\n\
-             crates/a.rs:3: let column_widths = 3;\n\
-             crates/b.rs:1: let column_widths = 4;\n\
-             crates/b.rs:2: let column_widths = 5;\n\
-             crates/c.rs:9: let column_widths = 6;\n\
-             crates/c.rs:12: let column_widths = 7;";
+        let usages = "usages of `column_widths` — 7 hits in 3 files (textual, word-boundary \
+                      matching — not a compiler's answer)\n\ncrates/a.rs — 3 hits; declaration at \
+                      12\n  12  fn column_widths() -> usize {\n  40  let column_widths = 1;\n  \
+                      41  let column_widths = 2;\ncrates/b.rs — 2 hits; declaration at 3\n  3  \
+                      pub const column_widths: usize = 80;\n  9  let column_widths = 3;\n\
+                      crates/c.rs — 2 hits\n  1  let column_widths = 4;\n  7  let column_widths \
+                      = 5;";
         let cargo: String = (0..41)
             .map(|n| format!("test {n} ... ok"))
             .collect::<Vec<_>>()
@@ -11398,7 +11396,7 @@ mod tests {
                     .to_string(),
             ),
             ("c2", read),
-            ("c3", search.to_string()),
+            ("c3", usages.to_string()),
             ("c4", "edited text.rs — 3 edits".to_string()),
             ("c5", format!("{cargo}\n[exit 0 after 5s]")),
             ("c6", "[exit 101]".to_string()),
@@ -11475,7 +11473,7 @@ mod tests {
                 // arrow is the column's mark, and the pair stands split because
                 // this pane's box holds both whole.
                 split_row("▤ text.rs 1408→1530", "", "123L/9000L 4KB", 88),
-                split_row("⌕ \"column_widths\" in crates", "", "7 hits 266B", 88),
+                grid_row("↥ \"column_widths\"", "7 hits in 3 files", 88),
                 grid_row("± text.rs", "3 hunks", 88),
                 split_row("❯ cargo test -p mush-core", "5s", "41L 604B", 88),
                 grid_row("❯ cargo clippy --all-targets", "exit 101", 88),
@@ -11830,8 +11828,8 @@ mod tests {
                 grid_row("◐", "2 agents · 1 job · 1 unread", 88),
                 split_row("▤ text.rs 1408→1530", "", "123L/9000L 4KB", 88),
                 "│ of 9000L".to_string(),
-                split_row("⌕ \"column_widths\" in crates", "", "7 hits 266B", 88),
-                "│ 7 hits in crates/a.rs, crates/b.rs, crates/c.rs".to_string(),
+                grid_row("↥ \"column_widths\"", "7 hits in 3 files", 88),
+                "│ declarations at crates/a.rs:12, crates/b.rs:3".to_string(),
                 grid_row("± text.rs", "3 hunks", 88),
                 split_row("❯ cargo test -p mush-core", "5s", "41L 604B", 88),
                 grid_row("❯ cargo clippy --all-targets", "exit 101", 88),
@@ -11859,13 +11857,14 @@ mod tests {
                 "│ 1529: line 121 in the table's own column".to_string(),
                 "│ 1530: line 122 in the table's own column".to_string(),
                 "│       [mush: lines 1408–1530 of 9000 — read on with offset=1531]".to_string(),
-                "│ crates/a.rs:1: let column_widths = 1;".to_string(),
-                "│ crates/a.rs:2: let column_widths = 2;".to_string(),
-                "│ crates/a.rs:3: let column_widths = 3;".to_string(),
-                "│ crates/b.rs:1: let column_widths = 4;".to_string(),
-                "│ crates/b.rs:2: let column_widths = 5;".to_string(),
-                "│ crates/c.rs:9: let column_widths = 6;".to_string(),
-                "│ crates/c.rs:12: let column_widths = 7;".to_string(),
+                "│ usages of `column_widths` — 7 hits in 3 files (textual, word-boundary matching — not".to_string(),
+                "│ a compiler's answer)".to_string(),
+                "│ ".to_string(),
+                "│ … 6 lines …".to_string(),
+                "│   9  let column_widths = 3;".to_string(),
+                "│ crates/c.rs — 2 hits".to_string(),
+                "│   1  let column_widths = 4;".to_string(),
+                "│   7  let column_widths = 5;".to_string(),
                 "│ edited text.rs — 3 edits".to_string(),
                 "│ test 0 ... ok".to_string(),
                 "│ test 1 ... ok".to_string(),
