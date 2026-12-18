@@ -477,6 +477,48 @@ pub enum KeyWrite {
 }
 
 impl UserConfig {
+    /// The key this file holds for an endpoint host, by the one rule startup
+    /// and a runtime endpoint switch share: the `api_keys` entry for
+    /// `target_host` (case-insensitive; findings C6, D6), else the legacy flat
+    /// `api_key` when `flat_allowed` — the caller decides whether the flat key
+    /// belongs to this endpoint, because it has no host of its own.
+    ///
+    /// An entry the map holds for the host is the answer even when it is
+    /// empty: an empty string in the file is no key, not a key. Hand-edited,
+    /// it used to become `Some("")`, and three surfaces then disagreed about
+    /// one state: `/key`'s ack read `api key set (••••…)`, `--print-config`
+    /// read `(none)` (it filters the empty string itself), and every request
+    /// carried `Authorization: Bearer ` with nothing after it (finding D22).
+    /// `MUSH_API_KEY=""` is already dropped by `env_nonempty`, so this is the
+    /// file's own road to that state — and it is never a reason to fall back
+    /// to the flat key.
+    ///
+    /// A stated key is checked before it is kept, and the file's path is named
+    /// with the refusal, for the reason the `base_url` arm of
+    /// [`crate::config::resolve`] names it: `MUSH_CONFIG` can point anywhere,
+    /// so the layer's name alone is not enough to find the line to fix
+    /// (finding C7).
+    pub fn key_for_host(
+        &self,
+        target_host: &str,
+        flat_allowed: bool,
+    ) -> Result<Option<String>, String> {
+        let entry = self
+            .api_keys
+            .iter()
+            .find(|(stored, _)| stored.eq_ignore_ascii_case(target_host));
+        let (road, stated) = match entry {
+            Some((_, key)) => ("home config's api_keys", Some(key.as_str())),
+            None if flat_allowed => ("home config's api_key", self.api_key.as_deref()),
+            None => return Ok(None),
+        };
+        stated
+            .map(|key| crate::config::checked_key(key, road))
+            .transpose()
+            .map_err(|error| format!("{error} — {}", config_path_label()))
+            .map(|key| key.filter(|key| !key.is_empty()))
+    }
+
     pub fn load() -> Loaded {
         Self::load_at(config_path())
     }

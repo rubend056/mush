@@ -590,7 +590,7 @@ pub fn parse_key_env(value: &str) -> Result<String, String> {
 /// because two ports on one box can be two different servers. Case is not part
 /// of the answer either, because DNS is not case-sensitive; callers compare
 /// with [`str::eq_ignore_ascii_case`].
-pub(crate) fn host_of(url: &str) -> &str {
+pub fn host_of(url: &str) -> &str {
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     after_scheme
         .split(['/', '?', '#'])
@@ -1277,35 +1277,15 @@ fn resolve_in(
     // arms above so the host looked up is the endpoint that won, not one a
     // later arm replaces. A key stated above this layer is not the file's to
     // state, so it stays: the environment's is already in the base config
-    // (findings C6, D6).
+    // (findings C6, D6). The session layer below may move the endpoint again,
+    // so this lookup is repeated for the endpoint it settles on.
     if !key_given && config.api_key.is_none() {
-        let host = host_of(&config.base_url);
-        let entry = home
-            .api_keys
-            .iter()
-            .find(|(stored, _)| stored.eq_ignore_ascii_case(host));
-        let (road, stated) = match entry {
-            Some((_, key)) => ("home config's api_keys", Some(key.as_str())),
-            None => ("home config's api_key", home.api_key.as_deref()),
-        };
-        // An empty string in the file is no key, not a key. Hand-edited, it
-        // used to become `Some("")`, and three surfaces then disagreed about
-        // one state: `/key`'s ack read `api key set (••••…)`, `--print-config`
-        // read `(none)` (it filters the empty string itself), and every
-        // request carried `Authorization: Bearer ` with nothing after it
-        // (finding D22). `MUSH_API_KEY=""` is already dropped by
-        // `env_nonempty`, so this is the file's own road to that state.
-        //
-        // A stated key is checked before it is kept, and the file's path is
-        // named with the refusal, for the reason the `base_url` arm above
-        // names it: `MUSH_CONFIG` can point anywhere, so the layer's name
-        // alone is not enough to find the line to fix (finding C7).
-        config.api_key = stated
-            .map(|key| checked_key(key, road))
-            .transpose()
-            .map_err(|error| format!("{error} — {}", crate::userconfig::config_path_label()))?
-            .filter(|key| !key.is_empty());
+        config.api_key = home.key_for_host(host_of(&config.base_url), true)?;
     }
+    // The endpoint the layers above the session settle on: the session's own
+    // `base_url` arm below may move it, and a legacy flat key is only ever
+    // adopted for the host it was already in reach of (finding D6).
+    let layer2_endpoint = config.base_url.clone();
     if !model_given && config.model.is_empty() && !home.model.is_empty() {
         config.model = home.model.clone();
     }
@@ -1342,6 +1322,12 @@ fn resolve_in(
 
     // 3. The workspace's saved session: the last runtime choice beats the
     //    machine-global defaults.
+    //
+    // Whether the session moved the endpoint off the host a key was in force
+    // for. The notice waits for the final key adoption below: a home key for
+    // the host the session settled on means the endpoint has one, and the
+    // notice would then be false.
+    let mut key_dropped = false;
     if let Some(session) = session {
         if !url_given && !session.base_url.is_empty() {
             // A stored endpoint may not take a key minted for another host
@@ -1363,14 +1349,7 @@ fn resolve_in(
                 // human can see that the stored one never arrived.
                 Err(error) => notices.push(format!("{error} — keeping the endpoint {was}")),
             }
-            if config.forget_key_if_host_changed(&was) {
-                notices.push(format!(
-                    "session: endpoint {} is another host — no api key for this endpoint; \
-                     the key was not sent — /key <secret> sets one (saved to {})",
-                    config.base_url,
-                    crate::userconfig::config_path_label()
-                ));
-            }
+            key_dropped = config.forget_key_if_host_changed(&was);
         }
         if !provider_given && !session.provider.is_empty() {
             // A session is not hand-edited input the way the home config is —
@@ -1402,6 +1381,28 @@ fn resolve_in(
                 config.set_context(tokens);
             }
         }
+    }
+
+    // The home config's key for the endpoint the session settled on: the
+    // session layer above can move `base_url`, and a file that names keys by
+    // host must be read against the host a request will actually reach, not
+    // the one home/CLI/env happened to leave in force before the session was
+    // read (findings C6, D6). The flat fallback is only for the host it was
+    // already in reach of — a session that moved the endpoint to another host
+    // cannot pull a flat key across with it. A key stated above this layer
+    // (CLI/env) is never replaced, and a key already adopted stays.
+    if !key_given && config.api_key.is_none() {
+        let flat_allowed =
+            host_of(&config.base_url).eq_ignore_ascii_case(host_of(&layer2_endpoint));
+        config.api_key = home.key_for_host(host_of(&config.base_url), flat_allowed)?;
+    }
+    if key_dropped && config.api_key.is_none() {
+        notices.push(format!(
+            "session: endpoint {} is another host — no api key for this endpoint; \
+             the key was not sent — /key <secret> sets one (saved to {})",
+            config.base_url,
+            crate::userconfig::config_path_label()
+        ));
     }
 
     // The home config's window. A window there is a statement too, so it beats
@@ -2490,6 +2491,280 @@ base_url = "http://a:1"
             "the file is named: {error}"
         );
         assert!(!error.contains(bad), "the key's bytes are never echoed");
+    }
+
+    /// The reported bug: a home config naming only `api_keys` for the endpoint
+    /// a workspace's session settles on left the key unused, because the file
+    /// was read before the session's `base_url` was applied. The key is looked
+    /// up for the endpoint the session settles on, not the one the layers
+    /// above it happened to leave in force.
+    #[test]
+    fn the_home_key_for_the_sessions_settled_host_is_adopted() {
+        let home = UserConfig {
+            api_keys: [("api.deepseek.com".to_string(), "sk-deep".to_string())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://rubendpc:8078", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "https://api.deepseek.com", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.base_url, "https://api.deepseek.com");
+        assert_eq!(
+            resolved.config.api_key.as_deref(),
+            Some("sk-deep"),
+            "the file's entry for the endpoint the session settled on is adopted"
+        );
+        assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+    }
+
+    /// A session moving the endpoint to a host the file names takes *that*
+    /// host's key, even when the pre-session host had one that was dropped:
+    /// the drop notice is only for an endpoint left with no key (finding D6).
+    #[test]
+    fn the_home_key_for_the_final_host_wins_over_the_one_it_moved_off() {
+        let home = UserConfig {
+            base_url: "http://a:1".into(),
+            api_keys: [
+                ("a:1".to_string(), "sk-a".to_string()),
+                ("b:2".to_string(), "sk-b".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://base:0", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "http://b:2", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.base_url, "http://b:2");
+        assert_eq!(
+            resolved.config.api_key.as_deref(),
+            Some("sk-b"),
+            "the final host's own entry is adopted"
+        );
+        assert!(
+            resolved.notices.is_empty(),
+            "the run has a key, so it is not told it has none: {:?}",
+            resolved.notices
+        );
+    }
+
+    /// The map's entry for the settled host beats the legacy flat key, even
+    /// when the flat key was the one in force for the endpoint before the
+    /// session moved (findings C6, D6).
+    #[test]
+    fn the_map_entry_for_the_final_host_beats_the_flat_key() {
+        let home = UserConfig {
+            api_key: Some("sk-flat".into()),
+            api_keys: [("api.deepseek.com".to_string(), "sk-deep".to_string())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://rubendpc:8078", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "https://api.deepseek.com", "m")),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.config.api_key.as_deref(),
+            Some("sk-deep"),
+            "the map entry for the settled host, not the flat key"
+        );
+        assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+    }
+
+    /// A session that moves only the path or scheme stays on the flat key's
+    /// host: the key is kept.
+    #[test]
+    fn a_flat_key_stays_for_a_session_on_the_same_host() {
+        let home = home("custom", "http://home:4", "m");
+        for endpoint in ["https://home:4/v1", "http://home:4/proxy"] {
+            let resolved = resolve_with(
+                Config::new("http://base:0", "m", None),
+                &Overrides::default(),
+                &Overrides::default(),
+                &home,
+                Some(&stored("custom", endpoint, "m")),
+            )
+            .unwrap();
+            assert_eq!(
+                resolved.config.api_key.as_deref(),
+                Some("sk-home"),
+                "{endpoint}"
+            );
+            assert!(
+                resolved.notices.is_empty(),
+                "{endpoint}: {:?}",
+                resolved.notices
+            );
+        }
+    }
+
+    /// The flat key is tied to the endpoint it was adopted for: a session
+    /// moving to another host does not keep it, and says so exactly once
+    /// (finding D6).
+    #[test]
+    fn a_flat_key_does_not_follow_a_session_to_another_host() {
+        let home = UserConfig {
+            api_key: Some("sk-flat".into()),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://home:4", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "http://elsewhere:9", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.base_url, "http://elsewhere:9");
+        assert_eq!(resolved.config.api_key, None);
+        assert_eq!(resolved.notices.len(), 1, "{:?}", resolved.notices);
+        let notice = &resolved.notices[0];
+        assert!(notice.contains("http://elsewhere:9"), "{notice}");
+        assert!(notice.contains("/key"), "{notice}");
+    }
+
+    /// The same for a map entry held for the host the session moved off: it is
+    /// dropped, and the notice names the endpoint the run ends on.
+    #[test]
+    fn a_map_key_for_the_sessions_old_host_is_dropped_with_one_notice() {
+        let home = UserConfig {
+            base_url: "http://home:4".into(),
+            api_keys: [("home:4".to_string(), "sk-home".to_string())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://base:0", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "http://elsewhere:9", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.api_key, None);
+        assert_eq!(resolved.notices.len(), 1, "{:?}", resolved.notices);
+        let notice = &resolved.notices[0];
+        assert!(notice.contains("http://elsewhere:9"), "{notice}");
+        assert!(notice.contains("/key"), "{notice}");
+    }
+
+    /// A key stated by the environment or the command line is never replaced
+    /// by the home config's entry for the settled host (finding C11).
+    #[test]
+    fn a_stated_key_beats_the_home_key_for_the_sessions_settled_host() {
+        let home = UserConfig {
+            api_keys: [("api.deepseek.com".to_string(), "sk-home".to_string())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let env = Overrides {
+            url: Some("https://api.deepseek.com".into()),
+            api_key: Some("sk-env".into()),
+            ..Overrides::default()
+        };
+        let resolved = resolve_with(
+            Config::new("https://api.deepseek.com", "m", Some("sk-env".into())),
+            &Overrides::default(),
+            &env,
+            &home,
+            Some(&stored("custom", "https://api.deepseek.com", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.api_key.as_deref(), Some("sk-env"));
+        assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+
+        let cli = Overrides {
+            api_key: Some("sk-cli".into()),
+            ..Overrides::default()
+        };
+        let resolved = resolve_with(
+            Config::new("https://api.deepseek.com", "m", Some("sk-cli".into())),
+            &cli,
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "https://api.deepseek.com", "m")),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.api_key.as_deref(), Some("sk-cli"));
+        assert!(resolved.notices.is_empty(), "{:?}", resolved.notices);
+    }
+
+    /// The map entry adopted for the settled host goes through the same check
+    /// as every other key (finding C7): a bad value is refused by name, with
+    /// the file named, rather than sent with a header line of its own.
+    #[test]
+    fn a_bad_key_for_the_sessions_settled_host_is_refused_naming_the_file() {
+        let bad = "sk-inject-0123456789\r\nX-Injected-By-Key: yes";
+        let home = UserConfig {
+            api_keys: [("api.deepseek.com".to_string(), bad.to_string())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let error = resolve_with(
+            Config::new("http://rubendpc:8078", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            Some(&stored("custom", "https://api.deepseek.com", "m")),
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with(
+                "home config's api_keys contains a control character (\\r) — check the value"
+            ),
+            "{error}"
+        );
+        assert!(
+            error.contains(&crate::userconfig::config_path_label()),
+            "the file is named: {error}"
+        );
+        assert!(!error.contains(bad), "the key's bytes are never echoed");
+    }
+
+    /// A present-but-empty map entry is no key, not a reason to fall back to
+    /// the flat field: the map speaks for that host (finding D22).
+    #[test]
+    fn an_empty_map_entry_does_not_fall_back_to_the_flat_key() {
+        let home = UserConfig {
+            api_key: Some("sk-flat".into()),
+            base_url: "http://home:4".into(),
+            api_keys: [("home:4".to_string(), String::new())]
+                .into_iter()
+                .collect(),
+            ..UserConfig::default()
+        };
+        let resolved = resolve_with(
+            Config::new("http://base:0", "m", None),
+            &Overrides::default(),
+            &Overrides::default(),
+            &home,
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.config.base_url, "http://home:4");
+        assert_eq!(
+            resolved.config.api_key, None,
+            "the empty entry is the answer; the flat key does not stand in"
+        );
     }
 
     /// The host is the part of an endpoint a key is minted for: the authority,

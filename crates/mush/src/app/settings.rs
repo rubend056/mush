@@ -108,8 +108,10 @@ impl ConfigCell {
     /// (findings C6, D6). Every runtime road that changes the endpoint goes
     /// through this function, so no road can leave a key aimed at the old host —
     /// and no request can be built with a key whose endpoint changed under it —
-    /// and the answer says whether one was dropped, which is the one thing a
-    /// caller owes the human in the acknowledgement.
+    /// and the answer says whether one was dropped. The two runtime switches
+    /// then adopt the home config's key for the new host when the run has none
+    /// (`App::adopt_home_key`), and it is the key in force after that adoption
+    /// the acknowledgement reports (findings C6, D6).
     pub fn edit(&mut self, f: impl FnOnce(&mut Config)) -> bool {
         let was = self.ui.base_url.clone();
         let key_was = self.ui.api_key.clone();

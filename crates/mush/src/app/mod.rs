@@ -57,7 +57,7 @@ use crossbeam_channel::Sender;
 use ratatui::crossterm::event::{KeyEvent, MouseEvent};
 use ratatui::layout::Rect;
 
-use mush_core::config::{checked_url, Vision, BYTES_PER_TOKEN};
+use mush_core::config::{checked_url, host_of, Vision, BYTES_PER_TOKEN};
 use mush_core::message::{Image, Message};
 use mush_core::provider::ProviderRow;
 use mush_core::userconfig::KeyWrite;
@@ -4050,7 +4050,7 @@ impl App {
             Command::Url(url) => {
                 // A new endpoint may host a different model with a different
                 // window; re-derive it unless the human stated one (finding A5).
-                let forgotten = self.switch_endpoint(&url);
+                let no_key = self.switch_endpoint(&url);
                 // The endpoint is one of the fields the session stores, and the
                 // session outranks the home config on the next start
                 // (`config::resolve` reads it last), so the switch has to mark
@@ -4063,10 +4063,10 @@ impl App {
                     self.cfg().base_url,
                     self.context_label()
                 );
-                if forgotten {
-                    // The fetch above went out without the key: say what is
+                if no_key {
+                    // The fetch above went out without a key: say what is
                     // missing and where a new one goes, the same words the
-                    // `/provider` arm uses (finding C6).
+                    // `/provider` arm uses (findings C6, D6).
                     line.push_str(" · ");
                     line.push_str(&self.no_key_hint());
                 }
@@ -4522,7 +4522,7 @@ impl App {
             ));
             return;
         };
-        let Some(forgotten) = self.switch_provider(&row) else {
+        let Some(no_key) = self.switch_provider(&row) else {
             // The row states an endpoint no request may be built from, and the
             // refusal is already the one sentence in the slot: nothing was
             // written, and nothing else is worth saying (finding D19).
@@ -4560,10 +4560,10 @@ impl App {
                 model,
                 self.context_label()
             );
-            if forgotten {
+            if no_key {
                 // The model-list fetch above was the first request, and it went
-                // out without the key: the acknowledgement names what is missing
-                // and the road back (finding C6).
+                // out without a key: the acknowledgement names what is missing
+                // and the road back (findings C6, D6).
                 line.push_str(" · ");
                 line.push_str(&self.no_key_hint());
             }
@@ -4571,10 +4571,11 @@ impl App {
         }
     }
 
-    /// The tail an ack gets when a host change took the key: what is missing
-    /// and the road back. One spelling for the `/provider` and `/url` arms, so
-    /// the two cannot describe the same loss two ways — and `/key` keeps
-    /// stating its own destination, as it already does (findings C6, D6).
+    /// The tail an ack gets when the endpoint in force has no key after the
+    /// switch and its home-config adoption: what is missing and the road back.
+    /// One spelling for the `/provider` and `/url` arms, so the two cannot
+    /// describe the same absence two ways — and `/key` keeps stating its own
+    /// destination, as it already does (findings C6, D6).
     fn no_key_hint(&self) -> String {
         format!(
             "no api key for this endpoint — /key <secret> sets one ({})",
@@ -4601,21 +4602,70 @@ impl App {
     /// Point mush at another endpoint, re-deriving the window for it (finding
     /// A5). One write, so no actor sees the new endpoint with the old window.
     ///
+    /// A host change forgets the key minted for the old host
+    /// ([`ConfigCell::edit`]'s rule, findings C6, D6); the home config is then
+    /// read again for a key belonging to the host now in force, because a
+    /// switch to a host the file names has its own key (the reported bug: a
+    /// home `api_keys` entry for the endpoint was not picked up). The read is
+    /// best effort, and the adopted key is not marked as stated, so the save
+    /// this arm makes keeps the file's own key structure ([`KeyWrite::Keep`],
+    /// finding C11).
+    ///
     /// The model list goes with the endpoint it was fetched from: the fetch out
     /// for the new one brings its own, and a picker opened before it lands must
     /// say `fetching…` rather than show the models of the endpoint the human
     /// left (finding D4).
     ///
-    /// Returns whether the new host took the key with it (finding C6): the
-    /// caller says so, because the fetch that follows is the first request
-    /// built against the new endpoint.
+    /// Returns whether the run is left with no key for the endpoint now in
+    /// force (finding C6): the caller's acknowledgement says so, because the
+    /// fetch that follows is the first request built against the new endpoint.
     fn switch_endpoint(&mut self, url: &str) -> bool {
-        let moved = self.cell.edit(|cfg| {
+        self.cell.edit(|cfg| {
             cfg.set_base_url(url);
             cfg.rederive_context();
         });
         self.models.clear();
-        moved
+        !self.adopt_home_key()
+    }
+
+    /// Give the run the home config's key for the endpoint in force when it
+    /// holds none: the `api_keys` entry for the endpoint's host (case-
+    /// insensitive), else the legacy flat `api_key` only when the file's own
+    /// `base_url` names that same host — a flat key is never carried to a host
+    /// the file did not tie it to (findings C6, D6).
+    ///
+    /// Best effort, because this runs after a `/provider` or `/url` switch:
+    /// the file is read again with [`UserConfig::load_from`] (never the
+    /// startup-migrating loader), and a file that cannot be read or a key it
+    /// refuses is silence here — startup already reported a complaint if there
+    /// was one. The key is adopted through the cell, so every actor sends it on
+    /// the next request — the model-list fetch `refresh_models` starts next
+    /// included. It is not marked as stated (`key_stated`), and the save the
+    /// switch makes keeps the file's own key structure ([`KeyWrite::Keep`],
+    /// finding C11): an adopted key is not duplicated or migrated into the
+    /// file, and an environment key never reaches it.
+    ///
+    /// Returns whether the run holds a key for the endpoint afterwards — one
+    /// it already had or one adopted here.
+    fn adopt_home_key(&mut self) -> bool {
+        if self.cfg().api_key.is_some() {
+            return true;
+        }
+        let Some(path) = self.home_config.clone() else {
+            return false;
+        };
+        let home = UserConfig::load_from(&path).config;
+        let key = {
+            let host = host_of(&self.cfg().base_url);
+            let flat_allowed =
+                !home.base_url.is_empty() && host_of(&home.base_url).eq_ignore_ascii_case(host);
+            home.key_for_host(host, flat_allowed).ok().flatten()
+        };
+        let Some(key) = key else {
+            return false;
+        };
+        self.cell.edit(|cfg| cfg.api_key = Some(key));
+        true
     }
 
     /// Select a provider row: the endpoint it owns, the model it states or
@@ -4630,12 +4680,15 @@ impl App {
     /// rather than switched to and refused by the request it builds (finding
     /// D19). A row that keeps the endpoint states nothing to check.
     ///
-    /// Returns whether the switch moved the endpoint to another host and
-    /// dropped the key with it ([`ConfigCell::edit`]'s rule, finding C6), or
-    /// `None` for a row whose endpoint was refused — the caller's `fail` is
-    /// then the one sentence in the slot. A row that keeps the endpoint
-    /// (`custom`'s own, and a config row with no `base_url`) keeps the key, too:
-    /// the destination did not move.
+    /// Returns whether the run is left with no key for the endpoint now in
+    /// force after the switch and the home config's key for that endpoint has
+    /// been adopted when the run had none ([`Self::adopt_home_key`], findings
+    /// C6, D6), or `None` for a row whose endpoint was refused — the caller's
+    /// `fail` is then the one sentence in the slot. A row that keeps the
+    /// endpoint (`custom`'s own, and a config row with no `base_url`) keeps a
+    /// key it has, and may adopt the file's key for that endpoint when it has
+    /// none: re-picking a provider is one road a human expects to pick up the
+    /// file's key for where they already point.
     fn switch_provider(&mut self, row: &ProviderRow) -> Option<bool> {
         let endpoint = if row.switches_endpoint {
             match checked_url(&row.base_url, "/provider") {
@@ -4649,7 +4702,7 @@ impl App {
             None
         };
         let known = row.model_ids();
-        let moved = self.cell.edit(|cfg| {
+        self.cell.edit(|cfg| {
             cfg.provider = row.clone();
             // A row that owns an endpoint points at it; one that stands for
             // "wherever the human pointed mush" keeps the endpoint already set.
@@ -4684,7 +4737,7 @@ impl App {
         if row.switches_endpoint {
             self.models.clear();
         }
-        Some(moved)
+        Some(!self.adopt_home_key())
     }
 
     /// Apply the row `Enter` landed on. The row carries its own id, so nothing
@@ -18536,7 +18589,10 @@ mod tests {
         );
         assert_eq!(
             text_of(&app),
-            "provider: home · http://127.0.0.1:2 · model lfm2-vl · ctx ~32.8k"
+            format!(
+                "provider: home · http://127.0.0.1:2 · model lfm2-vl · ctx ~32.8k · no api key for this endpoint — /key <secret> sets one ({})",
+                app.saved_to()
+            )
         );
     }
 
@@ -18602,6 +18658,348 @@ mod tests {
             text_of(&app),
             "provider: local · keeps the endpoint http://127.0.0.1:1 · model test-model · ctx ~32.8k"
         );
+    }
+
+    /// The reported bug, on the runtime road: selecting a provider whose host
+    /// the home config names adopts that host's key when the run has none —
+    /// before the model-list fetch, so the first request carries it. The
+    /// acknowledgement says nothing about a missing key, the actors hold it,
+    /// and the save keeps `key_stated` false (`KeyWrite::Keep`), so the file's
+    /// key structure is untouched (findings C6, C11, D6).
+    #[test]
+    fn a_provider_switch_adopts_the_home_configs_key_for_the_new_host() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("provider-adopts-home-key");
+        let home = Scratch::new("app-provider-home-key");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            r#"[api_keys]
+"127.0.0.1:2" = "sk-home-0123456789"
+"#,
+        )
+        .unwrap();
+        install_home_providers(
+            &mut app,
+            &[("home", home_row("http://127.0.0.1:2", "lfm2-vl"))],
+        );
+
+        run(&mut app, "/provider home");
+
+        assert_eq!(app.cfg().base_url, "http://127.0.0.1:2");
+        assert_eq!(
+            app.cell.ui().api_key.as_deref(),
+            Some("sk-home-0123456789"),
+            "the UI holds the file's key for the host the switch picked"
+        );
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-home-0123456789"),
+            "and the actors send it on the next request"
+        );
+        let line = text_of(&app);
+        assert!(
+            !line.contains("no api key") && !line.contains("/key"),
+            "the ack says nothing about a missing key: {line}"
+        );
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(
+            saved.api_keys.get("127.0.0.1:2").map(String::as_str),
+            Some("sk-home-0123456789"),
+            "the file keeps its own entry"
+        );
+        assert_eq!(saved.api_keys.len(), 1, "nothing was duplicated");
+        assert_eq!(saved.api_key, None, "no flat key was written");
+        assert_eq!(
+            saved.base_url, "http://127.0.0.1:2",
+            "the switch's fields landed"
+        );
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written.matches("sk-home-0123456789").count(),
+            1,
+            "the key appears once, not duplicated or migrated: {written}"
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Re-picking a provider that keeps the endpoint still adopts the home
+    /// key for that endpoint when the run has none — the human's workaround
+    /// of re-picking `/provider` had to help.
+    #[test]
+    fn a_provider_that_keeps_the_endpoint_still_adopts_its_home_key() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("provider-keeps-adopts-key");
+        let home = Scratch::new("app-provider-keeps-home-key");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            "[api_keys]\n\"127.0.0.1:1\" = \"sk-home-0123456789\"\n",
+        )
+        .unwrap();
+
+        run(&mut app, "/provider custom");
+
+        assert_eq!(app.cfg().base_url, "http://127.0.0.1:1");
+        assert_eq!(app.cell.ui().api_key.as_deref(), Some("sk-home-0123456789"));
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-home-0123456789")
+        );
+        let line = text_of(&app);
+        assert!(!line.contains("/key"), "{line}");
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(saved.api_keys.len(), 1);
+        assert_eq!(saved.api_key, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `/url` re-adopts the home config's key for the host it points at, and
+    /// the map's entry beats the legacy flat key (findings C6, D6, C11): the
+    /// save keeps the file's key structure exactly — the flat key stays flat
+    /// and no entry is added or moved.
+    #[test]
+    fn a_url_switch_adopts_the_maps_key_for_the_new_host_and_migrates_nothing() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("url-adopts-map-key");
+        let home = Scratch::new("app-url-map-key");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            r#"api_key = "sk-flat-0123456789"
+base_url = "http://127.0.0.1:1"
+
+[api_keys]
+"127.0.0.1:2" = "sk-map-0123456789"
+"#,
+        )
+        .unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2/v1");
+
+        assert_eq!(app.cfg().base_url, "http://127.0.0.1:2/v1");
+        assert_eq!(
+            app.cell.ui().api_key.as_deref(),
+            Some("sk-map-0123456789"),
+            "the map's entry for the new host, not the flat key"
+        );
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-map-0123456789")
+        );
+        let line = text_of(&app);
+        assert!(
+            !line.contains("no api key") && !line.contains("/key"),
+            "{line}"
+        );
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(
+            saved.api_key.as_deref(),
+            Some("sk-flat-0123456789"),
+            "Keep left the flat key where it was"
+        );
+        assert_eq!(saved.api_keys.len(), 1, "no entry was added");
+        assert_eq!(
+            saved.api_keys.get("127.0.0.1:2").map(String::as_str),
+            Some("sk-map-0123456789")
+        );
+        assert_eq!(saved.base_url, "http://127.0.0.1:2/v1");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// The flat key at runtime is only for the host the file's own `base_url`
+    /// names; with no `base_url` it belongs to no host and is not carried to
+    /// one a switch picks — the run has no key and its ack says so.
+    #[test]
+    fn a_flat_home_key_without_a_home_endpoint_is_not_adopted_for_a_new_host() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("flat-home-key-unhomed");
+        let home = Scratch::new("app-flat-unhomed");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(&path, "api_key = \"sk-flat-0123456789\"\n").unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2/v1");
+
+        assert_eq!(
+            app.cell.ui().api_key,
+            None,
+            "no host ties the flat key to this one"
+        );
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key,
+            None,
+            "and no actor sends it"
+        );
+        let line = text_of(&app);
+        assert!(line.contains("no api key for this endpoint"), "{line}");
+        assert!(line.contains("/key"), "{line}");
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(saved.api_key.as_deref(), Some("sk-flat-0123456789"));
+        assert!(saved.api_keys.is_empty(), "no map entry was invented");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A flat key whose file names the endpoint's own host is adopted, and
+    /// the `Keep` save leaves it flat rather than migrating it into the map
+    /// (finding C11).
+    #[test]
+    fn an_adopted_flat_key_stays_flat_in_the_file() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("flat-home-key-adopted");
+        let home = Scratch::new("app-flat-adopted");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            "api_key = \"sk-flat-0123456789\"\nbase_url = \"http://127.0.0.1:2\"\n",
+        )
+        .unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2/v1");
+
+        assert_eq!(app.cell.ui().api_key.as_deref(), Some("sk-flat-0123456789"));
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-flat-0123456789")
+        );
+        let line = text_of(&app);
+        assert!(!line.contains("/key"), "{line}");
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(
+            saved.api_key.as_deref(),
+            Some("sk-flat-0123456789"),
+            "the flat key was not migrated by the automatic save"
+        );
+        assert!(saved.api_keys.is_empty(), "and no map entry was made");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// Switching between two hosts the file names adopts each host's own key
+    /// in turn (findings C6, D6).
+    #[test]
+    fn switching_between_hosts_re_adopts_each_hosts_home_key() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("re-adopts-host-keys");
+        let home = Scratch::new("app-readopts-keys");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            r#"base_url = "http://127.0.0.1:1"
+
+[api_keys]
+"127.0.0.1:1" = "sk-one-0123456789"
+"127.0.0.1:2" = "sk-two-0123456789"
+"#,
+        )
+        .unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2");
+        assert_eq!(app.cell.ui().api_key.as_deref(), Some("sk-two-0123456789"));
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-two-0123456789")
+        );
+        let line = text_of(&app);
+        assert!(!line.contains("/key"), "{line}");
+
+        run(&mut app, "/url http://127.0.0.1:1");
+        assert_eq!(app.cell.ui().api_key.as_deref(), Some("sk-one-0123456789"));
+        assert_eq!(
+            app.cell.handle().config().unwrap().api_key.as_deref(),
+            Some("sk-one-0123456789")
+        );
+        let line = text_of(&app);
+        assert!(!line.contains("/key"), "{line}");
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(saved.api_keys.len(), 2, "both entries survive");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `/url` moving to a host the home config does not name, while it names
+    /// the host being left, leaves the run with no key and says so; the
+    /// same-host path change keeps the key (findings C6, D6).
+    #[test]
+    fn a_url_switch_without_a_home_key_for_the_host_says_it_has_none() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("url-no-home-key");
+        let home = Scratch::new("home-file-url-no-home-key");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            "[api_keys]\n\"127.0.0.1:1\" = \"sk-old-0123456789\"\n",
+        )
+        .unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2/v1");
+        assert_eq!(
+            app.cell.ui().api_key,
+            None,
+            "the old host's key does not follow"
+        );
+        let line = text_of(&app);
+        assert!(line.contains("no api key for this endpoint"), "{line}");
+        assert!(line.contains("/key"), "{line}");
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(
+            saved.api_keys.get("127.0.0.1:1").map(String::as_str),
+            Some("sk-old-0123456789"),
+            "the old host's entry survives"
+        );
+        assert_eq!(saved.api_keys.len(), 1);
+
+        app.cell
+            .edit(|cfg| cfg.api_key = Some("sk-two-0123456789".into()));
+        run(&mut app, "/url http://127.0.0.1:2/proxy");
+        assert_eq!(
+            app.cell.ui().api_key.as_deref(),
+            Some("sk-two-0123456789"),
+            "a same-host path change keeps its key"
+        );
+        let line = text_of(&app);
+        assert!(!line.contains("/key"), "{line}");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// `/key <secret>` is still the one road that states a key for the file:
+    /// the automatic adoption after a switch is not a statement, and a typed
+    /// key still lands under the endpoint's host and says where.
+    #[test]
+    fn a_typed_key_is_still_stated_for_the_file_after_a_switch() {
+        isolate_user_config();
+        let (mut app, _rx) = test_app("key-after-switch");
+        let home = Scratch::new("home-file-key-after-switch");
+        let path = home.join("config.toml");
+        app.home_config = Some(path.clone());
+        std::fs::write(
+            &path,
+            "[api_keys]\n\"127.0.0.1:2\" = \"sk-home-0123456789\"\n",
+        )
+        .unwrap();
+
+        run(&mut app, "/url http://127.0.0.1:2/v1");
+        assert_eq!(app.cell.ui().api_key.as_deref(), Some("sk-home-0123456789"));
+        run(&mut app, "/key sk-typed-0123456789");
+        assert_eq!(app.cfg().api_key.as_deref(), Some("sk-typed-0123456789"));
+        let saved = UserConfig::load_from(&path).config;
+        assert_eq!(
+            saved.api_keys.get("127.0.0.1:2").map(String::as_str),
+            Some("sk-typed-0123456789"),
+            "the stated key replaced the host's entry"
+        );
+        assert_eq!(saved.api_keys.len(), 1);
+        assert_eq!(saved.api_key, None);
+        assert!(
+            text_of(&app).contains(&format!("saved to {}", path.display())),
+            "{}",
+            text_of(&app)
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The snapshot a command's own choice left for the debounce: the app is

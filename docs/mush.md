@@ -1140,10 +1140,12 @@ not know, it keeps); then one `#` line directly above each key mush writes. The
 reasons a field exists are here, in the manual, not in a file a human opens to
 change one number. Every field is optional: `api_keys` (a host → key map — the
 key for each endpoint's authority, so switching the endpoint keeps each host's
-own key and switching back adopts it again), `api_key` (the flat key an older
-file carried: a legacy read-only fallback for a host the map does not name,
-migrated under its host by the next save and never written afresh — and never
-null, since TOML has none), `provider`, `base_url`, `model`, `context` (a stated
+own key and switching back adopts it again; startup looks up the entry for the
+endpoint the session layer settled on, and `/provider` and `/url` re-adopt the
+file's key for the new host when no key is in force), `api_key` (the flat key
+an older file carried: a legacy read-only fallback for a host the map does not
+name, migrated under its host by the next save and never written afresh — and
+never null, since TOML has none), `provider`, `base_url`, `model`, `context` (a stated
 window), `temperature`, `max_completion_tokens` (`true` sends the reply cap as
 `max_completion_tokens`, and `--print-config` prints the number this window
 affords), `reasoning_effort` (`"low"`, `"high"` or `"max"`), `thinking` (`true`

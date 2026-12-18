@@ -148,11 +148,14 @@ thinking = false
 The key is a host → key map: one entry per endpoint, keyed by its authority
 (`host[:port]`, a quoted key in the file because it is not a bare one), so
 moving the endpoint to another host keeps the old host's key and switching back
-adopts it again. A file written before the map carried a flat `api_key`
-instead; it is still read, still means a key for a host the map has no entry
-for, and the next save migrates it under the host the file's own `base_url`
-names. A null is never written (TOML has none): the flat field is written only
-when there is a key to write.
+adopts it again. Mush looks the map up for the endpoint actually settled at
+startup — after a workspace session's `base_url` — and `/provider` and `/url`
+re-adopt the file's key for the host they switch to whenever no key is in
+force. A file written before the map carried a flat `api_key` instead; it is
+still read, still means a key for a host the map has no entry for, and the next
+save migrates it under the host the file's own `base_url` names. A null is
+never written (TOML has none): the flat field is written only when there is a
+key to write.
 
 The file mush wrote before this one was `config.json`, and the first startup
 that finds it converts it once — the TOML file missing with the JSON beside it,
