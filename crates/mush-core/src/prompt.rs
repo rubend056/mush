@@ -305,10 +305,8 @@ pub fn tool_schemas() -> Vec<Value> {
              Textual and best-effort — `held` in `beheld` is not a row, `self.held` is; no \
              identifier resolution, no scope, no call graph — so a comment or a string can be \
              a row and a miss is not proof the symbol is absent (the files the walk could \
-             not read are counted). No `path`: the walk is the whole workspace, and a \
-             narrower question is `shell`'s (`rg -n -w`). And no word flag: the word \
-             is this call's own rule — alphanumerics and `_` — so a caller who wants the \
-             regex boundary writes `\\b` into a `shell` pattern.",
+             not read are counted). No `path`: the walk is the whole workspace. And no word \
+             flag: the word is this call's own rule — alphanumerics and `_`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -526,12 +524,12 @@ mod tests {
     }
 
     /// `usages` takes the symbol and nothing else: no `path` — the walk is the
-    /// whole workspace and a narrower question is `shell`'s — and no word
-    /// flag anywhere, which the schema used to promise ("a word toggle") while
-    /// none existed. The word is the rule's own, alphanumerics and `_`; a caller
-    /// who wants the regex boundary writes `\b` into a `shell` pattern —
-    /// a letter outside ASCII is a word character here, which `\bcafé\b`
-    /// misses (`crate::tools`' argument).
+    /// whole workspace — and no word flag anywhere, which the schema used to
+    /// promise ("a word toggle") while none existed. The word is the rule's
+    /// own, alphanumerics and `_`, and the description offers no competing
+    /// tool (no `rg`, no `shell`): the answer is this call's alone, and a
+    /// letter outside ASCII is a word character here (`crate::tools`'
+    /// argument).
     #[test]
     fn the_usages_schema_takes_one_argument_and_promises_no_word_toggle() {
         let usages = tool_schemas()
@@ -551,8 +549,12 @@ mod tests {
         let description = usages["function"]["description"].as_str().unwrap();
         assert!(!description.contains("word toggle"), "{description}");
         assert!(
-            description.contains("`shell`") && description.contains("`rg -n -w`"),
-            "the road that narrows a file is named: {description}"
+            !description.contains("rg") && !description.contains("shell"),
+            "the schema points at no competing tool: {description}"
+        );
+        assert!(
+            description.contains("No `path`") && description.contains("whole workspace"),
+            "the walk is the whole workspace by design: {description}"
         );
         assert!(
             description.contains("alphanumerics and `_`"),

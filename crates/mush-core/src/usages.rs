@@ -572,6 +572,38 @@ mod tests {
         );
     }
 
+    /// The walk builds each file's rows against the answer's full room once and
+    /// cuts them to the room left when it replays, so that must be the same
+    /// list `rows_within` builds against the smaller room directly: every room
+    /// is a prefix of the larger room's definitions-first order, proof row
+    /// included.
+    #[test]
+    fn a_bounded_row_list_is_the_prefix_of_the_larger_room() {
+        let text: String = (1..=80)
+            .map(|n| {
+                if n == 70 {
+                    "fn held() {}\n".to_string()
+                } else if n % 3 == 0 {
+                    format!("let a = held; // {n}\n")
+                } else {
+                    format!("// nothing {n}\n")
+                }
+            })
+            .collect();
+        let limit = 12;
+        let full = rows_within("held", &text, limit);
+        assert_eq!(full.len(), limit + 1);
+        for room in 0..=limit {
+            let mut prefix = full.clone();
+            prefix.truncate(room + 1);
+            assert_eq!(
+                rows_within("held", &text, room),
+                prefix,
+                "room {room} is the larger room's prefix"
+            );
+        }
+    }
+
     /// The rows of one file: the declaration-looking line first (line order
     /// within the two halves), every row is its file's line, and the line
     /// number is the line's own 1-based number.

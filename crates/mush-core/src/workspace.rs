@@ -6,13 +6,15 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 
 use crate::git;
 use crate::message::Image;
 use crate::outline::Outline;
 use crate::session;
 use crate::text;
-use crate::usages::{FileUsages, Usages};
+use crate::usages::{FileUsages, Usage, Usages};
 
 /// Directories a walk never descends into: VCS metadata and build output, whose
 /// contents are never the workspace's work, and mush's own `.mush` — the
@@ -81,6 +83,23 @@ pub const IMAGE_FILE_CAP: u64 = 2 * 1024 * 1024;
 /// model does not need and a walk that takes minutes; `shell` is the road
 /// to that file.
 pub const WALK_FILE_CAP: u64 = 2 * 1024 * 1024;
+
+/// How much of a file the usage walk reads at a time before deciding: a NUL in
+/// a chunk skips the file at once instead of reading it whole, and a chunk is
+/// the unit the raw-byte prefilter scans. 64 KiB is big enough that a text file
+/// is a handful of reads and small enough that a binary file is not paid for
+/// past its first chunk.
+const USAGE_SCAN_CHUNK: usize = 64 * 1024;
+
+/// At least this many files a usage walk batches before sending a batch to the
+/// workers: small enough that a cap-hitting walk stops near the row that filled
+/// the answer rather than pulling the rest of a directory, large enough that a
+/// workspace with hundreds of thousands of files is not a batch per file.
+const USAGE_BATCH_MIN: usize = 64;
+
+/// Most workers one usage walk starts: files are opened and read in parallel,
+/// and the box also holds the agent and its siblings.
+const USAGE_MAX_WORKERS: usize = 8;
 
 /// The sentence a read of a CRLF file appends, from its one home: the window
 /// road ([`Workspace::read_window`]) writes it under the text it shows, and
@@ -630,8 +649,7 @@ impl Workspace {
     ///   over would name a different file, or none.
     ///
     /// `None` is not a silent loss: the road counts what it could not name and
-    /// the tool layer says how many and which road reaches them
-    /// (`shell`: `ls -b`, `rg`).
+    /// the tool layer says how many.
     fn name_for_model(&self, path: &Path) -> Option<String> {
         let name = path.strip_prefix(&self.root).unwrap_or(path).to_str()?;
         if name.trim() != name || name.contains(['\n', '\r']) {
@@ -1373,8 +1391,8 @@ impl Workspace {
     /// The third value is why the listing does not hand over a name it cannot
     /// open again: a name holding a line break reads as two entries, and a name
     /// `resolve` would trim names a different file — both are counted instead
-    /// of reported, and the tool layer says how many and where they can be
-    /// reached (finding B9). The listing's own shape must not make a file
+    /// of reported, and the tool layer says how many (finding B9). The
+    /// listing's own shape must not make a file
     /// unreachable, or hand one over that is not there. The count stops with
     /// the walk: a file the cap never reached is counted by the cap's own note
     /// ("the first N files") rather than guessed at past it.
@@ -1444,6 +1462,20 @@ impl Workspace {
     /// smaller claim than "no match" — and the claim a miss makes is the whole
     /// reason these counters exist.
     ///
+    /// The bytes are scanned before they are decoded: each file is opened once
+    /// and read in [`USAGE_SCAN_CHUNK`] chunks, so a NUL in the first chunk
+    /// skips a binary file without reading the rest, and a file whose raw bytes
+    /// never hold the symbol's UTF-8 is a miss without an allocation, decode or
+    /// line scan. A symbol holding U+FFFD falls back to the whole bounded read,
+    /// because lossy replacement can create that character from bytes the file
+    /// does not hold.
+    ///
+    /// Files are scanned in bounded batches over one worker pool, and the
+    /// results are replayed in the walk's own order, so the answer and its
+    /// counters are byte-for-byte the sequential walk's. Only one batch's rows
+    /// are alive at a time, and a single-candidate batch runs inline so a tiny
+    /// workspace pays no thread.
+    ///
     /// The cap stops the walk where it lands, like the listing's: the first
     /// row the cap cannot keep sets [`Usages::more`] and
     /// ends the walk. The row that made the answer one over the cap is the
@@ -1459,64 +1491,129 @@ impl Workspace {
         if symbol.contains('\n') {
             return Err(
                 "`symbol` must be one line's text — a line never holds a line break, so this \
-                 symbol can never be a word on one; shell (`rg -U`) is the road for a \
-                 pattern across lines"
+                 symbol can never be a word on one"
                     .to_string(),
             );
         }
-        let mut found = Usages::default();
-        self.walk(&self.root, &mut |path: &Path| {
-            // The name is needed before the file is opened: it is the group's
-            // prefix, and a name that cannot travel is not walked.
-            let Some(name) = self.name_for_model(path) else {
-                found.unnamed += 1;
-                return true;
-            };
-            let Ok(meta) = fs::metadata(path) else {
-                found.skipped += 1;
-                return true;
-            };
-            if meta.len() > WALK_FILE_CAP {
-                found.skipped += 1;
-                return true;
-            }
-            // Bounded like the other readers: the stat saw a file within the
-            // cap, and one that grew past it since is a skip rather than a
-            // whole load.
-            let Ok(bytes) = read_bounded(path, WALK_FILE_CAP) else {
-                found.skipped += 1;
-                return true;
-            };
-            if bytes.len() as u64 > WALK_FILE_CAP {
-                found.skipped += 1;
-                return true;
-            }
-            if bytes.contains(&0) {
-                found.skipped += 1;
-                return true;
-            }
-            found.scanned += 1;
-            let text = String::from_utf8_lossy(&bytes);
-            // The room the answer has left is the room the file's rows are
-            // built against: `rows_within` answers one row past it when there
-            // was more, which is this walk's proof, not the file's cost.
-            let room = limit.saturating_sub(found.hits());
-            let mut rows = crate::usages::rows_within(symbol, &text, room);
-            if rows.len() > room {
-                // The cap's own row is the proof of "there is more": nothing
-                // of it is shown, `more` is set, and the walk ends here.
-                rows.truncate(room);
-                found.more = true;
-                if !rows.is_empty() {
-                    found.groups.push(FileUsages { file: name, rows });
+        let needle = symbol.as_bytes();
+        let workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(USAGE_MAX_WORKERS);
+        let batch_size = (workers * 16).max(USAGE_BATCH_MIN);
+        let found = thread::scope(|scope| {
+            let mut found = Usages::default();
+            let (job_tx, job_rx) = mpsc::channel::<UsageJob>();
+            let job_rx = Arc::new(Mutex::new(job_rx));
+            let (result_tx, result_rx) = mpsc::channel::<(usize, FileScan)>();
+            let mut pool_started = false;
+            self.walk_batches(&self.root, batch_size, &mut |paths: &[PathBuf]| {
+                // The name is needed before the file is opened: it is the
+                // group's prefix, and a name that cannot travel is not walked.
+                let mut names: Vec<Option<String>> = Vec::with_capacity(paths.len());
+                let mut jobs: Vec<UsageJob> = Vec::new();
+                for (index, path) in paths.iter().enumerate() {
+                    match self.name_for_model(path) {
+                        Some(name) => {
+                            names.push(Some(name));
+                            jobs.push(UsageJob {
+                                index,
+                                path: path.clone(),
+                            });
+                        }
+                        None => names.push(None),
+                    }
                 }
-                return false;
-            }
-            if rows.is_empty() {
-                return true;
-            }
-            found.groups.push(FileUsages { file: name, rows });
-            true
+                let mut outcomes: Vec<Option<FileScan>> = (0..paths.len()).map(|_| None).collect();
+                if !jobs.is_empty() && !pool_started && (jobs.len() == 1 || workers <= 1) {
+                    let mut scratch = usage_scan_buffer(needle);
+                    for job in jobs {
+                        outcomes[job.index] = Some(scan_usage_file(
+                            &job.path,
+                            symbol,
+                            needle,
+                            limit,
+                            &mut scratch,
+                        ));
+                    }
+                } else if !jobs.is_empty() {
+                    if !pool_started {
+                        pool_started = true;
+                        for _ in 0..workers.min(jobs.len()) {
+                            let rx = Arc::clone(&job_rx);
+                            let tx = result_tx.clone();
+                            scope.spawn(move || {
+                                let mut scratch = usage_scan_buffer(needle);
+                                loop {
+                                    let job = {
+                                        let guard = match rx.lock() {
+                                            Ok(guard) => guard,
+                                            Err(poisoned) => poisoned.into_inner(),
+                                        };
+                                        match guard.recv() {
+                                            Ok(job) => job,
+                                            Err(_) => break,
+                                        }
+                                    };
+                                    let outcome = scan_usage_file(
+                                        &job.path,
+                                        symbol,
+                                        needle,
+                                        limit,
+                                        &mut scratch,
+                                    );
+                                    if tx.send((job.index, outcome)).is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    let count = jobs.len();
+                    for job in jobs {
+                        job_tx.send(job).expect("the usage worker pool is alive");
+                    }
+                    for _ in 0..count {
+                        let (index, outcome) =
+                            result_rx.recv().expect("the usage worker pool is alive");
+                        outcomes[index] = Some(outcome);
+                    }
+                }
+                let mut stopped = false;
+                for (index, name) in names.into_iter().enumerate() {
+                    let Some(name) = name else {
+                        found.unnamed += 1;
+                        continue;
+                    };
+                    match outcomes[index]
+                        .take()
+                        .expect("every named candidate was scanned")
+                    {
+                        FileScan::Skipped => found.skipped += 1,
+                        FileScan::Rows(mut rows) => {
+                            found.scanned += 1;
+                            let room = limit.saturating_sub(found.hits());
+                            if rows.len() > room {
+                                // The cap's own row is the proof of "there is
+                                // more": nothing of it is shown, `more` is set,
+                                // and the walk ends here.
+                                rows.truncate(room);
+                                found.more = true;
+                                if !rows.is_empty() {
+                                    found.groups.push(FileUsages { file: name, rows });
+                                }
+                                stopped = true;
+                                break;
+                            }
+                            if !rows.is_empty() {
+                                found.groups.push(FileUsages { file: name, rows });
+                            }
+                        }
+                    }
+                }
+                !stopped
+            });
+            found
         });
         Ok(found)
     }
@@ -1537,8 +1634,25 @@ impl Workspace {
     /// so a link that leaves the root never reaches here.)
     ///
     /// One walker for the listing and the usages walk: a second one is a second
-    /// answer to "what is a workspace file", and the two drift.
+    /// answer to "what is a workspace file", and the two drift. This is the
+    /// listing's walk: one path per batch, visited as the walk reaches it.
     fn walk(&self, start: &Path, visit: &mut dyn FnMut(&Path) -> bool) {
+        self.walk_batches(start, 1, &mut |batch| batch.iter().all(|path| visit(path)));
+    }
+
+    /// The one walker's traversal, yielding file paths in batches of at most
+    /// `batch_size` in exactly the order [`Self::walk`] visits them — each
+    /// directory's files in name order, its subdirectories after them,
+    /// depth-first — and stopping the moment `visit` answers `false`. The
+    /// usage walk batches so workers can scan several files at once while the
+    /// replay still reads the stream in walk order.
+    fn walk_batches(
+        &self,
+        start: &Path,
+        batch_size: usize,
+        visit: &mut dyn FnMut(&[PathBuf]) -> bool,
+    ) {
+        let batch_size = batch_size.max(1);
         let Ok(kind) = fs::symlink_metadata(start) else {
             return;
         };
@@ -1553,13 +1667,15 @@ impl Workspace {
             kind
         };
         if kind.is_file() {
-            visit(start);
+            let one = [start.to_path_buf()];
+            visit(&one);
             return;
         }
         if !kind.is_dir() {
             return;
         }
         let mut stack = vec![start.to_path_buf()];
+        let mut batch: Vec<PathBuf> = Vec::with_capacity(batch_size);
         while let Some(dir) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
                 continue;
@@ -1587,8 +1703,12 @@ impl Workspace {
                 if !kind.is_file() {
                     continue;
                 }
-                if !visit(&path) {
-                    return;
+                batch.push(path);
+                if batch.len() >= batch_size {
+                    if !visit(&batch) {
+                        return;
+                    }
+                    batch.clear();
                 }
             }
             // Depth-first, and in name order: the stack takes the directories
@@ -1596,6 +1716,9 @@ impl Workspace {
             while let Some(path) = next.pop() {
                 stack.push(path);
             }
+        }
+        if !batch.is_empty() {
+            visit(&batch);
         }
     }
 
@@ -2130,6 +2253,151 @@ fn create_paste_file(dir: &Path, millis: u128, mime: &str) -> Result<(String, fs
             Err(e) => return Err(format!("cannot write {}: {e}", paste_rel(&name))),
         }
     }
+}
+
+/// What scanning one file for a symbol produced.
+enum FileScan {
+    /// The walk could not read it: unreadable, over the cap, or binary.
+    Skipped,
+    /// The bytes were walked; `rows` holds at most `limit + 1` rows,
+    /// declaration-looking ones first, or none for a miss in a scanned file.
+    Rows(Vec<Usage>),
+}
+
+/// One file handed to a usage worker, with its slot in the current batch so
+/// the coordinator can put the results back in walk order.
+struct UsageJob {
+    index: usize,
+    path: PathBuf,
+}
+
+/// The bytes to carry between chunks for `needle`, or `None` when no file the
+/// walk reads can hold it at all (it is longer than [`WALK_FILE_CAP`]).
+fn usage_overlap(needle: &[u8]) -> Option<usize> {
+    let len = needle.len();
+    if len == 0 || len as u64 > WALK_FILE_CAP {
+        None
+    } else {
+        Some(len - 1)
+    }
+}
+
+/// The reusable chunk buffer one worker scans with, sized for this needle:
+/// `overlap` bytes of carry followed by one [`USAGE_SCAN_CHUNK`] of fresh read.
+fn usage_scan_buffer(needle: &[u8]) -> Vec<u8> {
+    let overlap = usage_overlap(needle).unwrap_or(0);
+    vec![0u8; overlap + USAGE_SCAN_CHUNK]
+}
+
+/// Whether `needle` occurs anywhere in `haystack`, byte for byte. The raw-byte
+/// prefilter's search: a skip table (Boyer–Moore–Horspool) keeps a text full
+/// of the needle's first byte from paying a full compare per position.
+fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+    let m = needle.len();
+    if m == 0 {
+        return true;
+    }
+    if m > haystack.len() {
+        return false;
+    }
+    if m == 1 {
+        return haystack.contains(&needle[0]);
+    }
+    let mut skip = [m; 256];
+    for (i, &byte) in needle[..m - 1].iter().enumerate() {
+        skip[byte as usize] = m - 1 - i;
+    }
+    let last = needle[m - 1];
+    let mut at = 0usize;
+    while at + m <= haystack.len() {
+        let byte = haystack[at + m - 1];
+        if byte == last && &haystack[at..at + m] == needle {
+            return true;
+        }
+        at += skip[byte as usize];
+    }
+    false
+}
+
+/// Scan one file for `symbol`'s rows.
+///
+/// The rule stays [`crate::usages::rows_within`]; what this adds is the cheap
+/// refusal. `scratch` is the worker's reusable buffer ([`usage_scan_buffer`]).
+/// Bytes are streamed in [`USAGE_SCAN_CHUNK`] chunks from one open handle, a
+/// NUL skips the file at once, and a file whose raw bytes never hold the
+/// symbol's UTF-8 is `Rows(Vec::new())` without decoding or scanning a line.
+fn scan_usage_file(
+    path: &Path,
+    symbol: &str,
+    needle: &[u8],
+    limit: usize,
+    scratch: &mut [u8],
+) -> FileScan {
+    let Ok(file) = fs::File::open(path) else {
+        return FileScan::Skipped;
+    };
+    let Ok(meta) = file.metadata() else {
+        return FileScan::Skipped;
+    };
+    if meta.len() > WALK_FILE_CAP {
+        return FileScan::Skipped;
+    }
+    // Lossy decoding turns invalid bytes into U+FFFD, so a needle holding that
+    // character can match bytes the file does not literally hold: it takes
+    // the whole-file road rather than the raw-byte prefilter.
+    if symbol.contains('\u{FFFD}') {
+        return scan_usage_file_whole(path, symbol, limit);
+    }
+    let searchable = usage_overlap(needle).is_some();
+    let overlap = scratch.len().saturating_sub(USAGE_SCAN_CHUNK);
+    let mut limited = (&file).take(WALK_FILE_CAP + 1);
+    let mut read_total: u64 = 0;
+    let mut matched = false;
+    let mut have = 0usize;
+    loop {
+        let n = match limited.read(&mut scratch[have..have + USAGE_SCAN_CHUNK]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return FileScan::Skipped,
+        };
+        if scratch[have..have + n].contains(&0) {
+            return FileScan::Skipped;
+        }
+        read_total += n as u64;
+        if read_total > WALK_FILE_CAP {
+            return FileScan::Skipped;
+        }
+        if searchable && !matched {
+            if bytes_contain(&scratch[..have + n], needle) {
+                matched = true;
+                have = 0;
+                continue;
+            }
+            let total = have + n;
+            let keep = overlap.min(total);
+            scratch.copy_within(total - keep..total, 0);
+            have = keep;
+        }
+    }
+    if !matched {
+        return FileScan::Rows(Vec::new());
+    }
+    scan_usage_file_whole(path, symbol, limit)
+}
+
+/// The whole-file road: re-read bounded, re-check the cap and NUL for races,
+/// decode lossily and run the row rule. Used for a file the byte prefilter
+/// matched and for a symbol holding U+FFFD.
+fn scan_usage_file_whole(path: &Path, symbol: &str, limit: usize) -> FileScan {
+    let Ok(bytes) = read_bounded(path, WALK_FILE_CAP) else {
+        return FileScan::Skipped;
+    };
+    if bytes.len() as u64 > WALK_FILE_CAP || bytes.contains(&0) {
+        return FileScan::Skipped;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    FileScan::Rows(crate::usages::rows_within(symbol, &text, limit))
 }
 
 /// The bytes of `path` read under `cap`, bounded to `cap + 1` so a file that
@@ -5188,7 +5456,10 @@ mod tests {
 
         let refused = ws.usages("held\nheld", 10).unwrap_err();
         assert!(refused.contains("line break"), "{refused}");
-        assert!(refused.contains("rg -U"), "{refused}");
+        assert!(
+            !refused.contains("rg") && !refused.contains("shell"),
+            "the refusal points at no competing tool: {refused}"
+        );
 
         // A prefix is not the word: `held` never answers for `held_x`, and
         // `held_x` answers for its own line.
@@ -5206,6 +5477,195 @@ mod tests {
         let dash = ws.usages("-", 10).unwrap();
         assert_eq!(dash.groups.len(), 1);
         assert_eq!(dash.groups[0].file, "b.txt");
+        let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// The raw-byte prefilter is lossless over the rule: a needle straddling
+    /// the 64 KiB chunk boundary is still found, and so is a non-ASCII needle
+    /// whose bytes split at it.
+    #[test]
+    fn a_usage_prefilter_finds_a_needle_across_the_chunk_boundary() {
+        let ws = temp_workspace("usage-chunk-boundary");
+        let mut straddle = vec![b'a'; USAGE_SCAN_CHUNK - 3];
+        straddle.push(b' ');
+        straddle.extend_from_slice(b"held\n");
+        fs::write(ws.root().join("straddle.txt"), &straddle).unwrap();
+        let mut accented = vec![b'b'; USAGE_SCAN_CHUNK - 2];
+        accented.push(b' ');
+        accented.extend_from_slice("é\n".as_bytes());
+        fs::write(ws.root().join("accent.txt"), &accented).unwrap();
+
+        let found = ws.usages("held", 100).unwrap();
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.groups[0].file, "straddle.txt");
+        assert_eq!(found.groups[0].rows.len(), 1);
+        assert_eq!(found.groups[0].rows[0].line, 1);
+        assert_eq!(found.scanned, 2, "the accented file was scanned too");
+        assert_eq!((found.skipped, found.unnamed), (0, 0));
+
+        let accented = ws.usages("é", 100).unwrap();
+        assert_eq!(accented.groups.len(), 1);
+        assert_eq!(accented.groups[0].file, "accent.txt");
+        assert_eq!(accented.scanned, 2);
+        assert!(
+            accented.groups[0].rows[0].text.ends_with('…'),
+            "a row is the huge line cut, not the line"
+        );
+        let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// A NUL skips a file from whichever chunk it lands in — the first chunk
+    /// before the rest is read, a later chunk even after the needle matched —
+    /// a file past the cap is skipped even when it opens with the needle, and
+    /// the cap edge itself is inclusive: exactly [`WALK_FILE_CAP`] is scanned,
+    /// one byte more is not.
+    #[test]
+    fn a_usage_walk_skips_binary_at_chunk_edges_and_obeys_the_cap_edges() {
+        let ws = temp_workspace("usage-prefilter-binary");
+        let mut first_nul = b"held\0".to_vec();
+        first_nul.resize(USAGE_SCAN_CHUNK + 16, b'x');
+        fs::write(ws.root().join("first_nul.bin"), &first_nul).unwrap();
+        let mut last_nul = vec![b'x'; USAGE_SCAN_CHUNK + 16];
+        last_nul[10..16].copy_from_slice(b" held ");
+        last_nul.extend_from_slice(b"\0tail");
+        fs::write(ws.root().join("last_nul.bin"), &last_nul).unwrap();
+        let mut over = b"held ".to_vec();
+        over.resize(WALK_FILE_CAP as usize + 1, b'x');
+        fs::write(ws.root().join("over.txt"), &over).unwrap();
+        fs::write(
+            ws.root().join("exact.txt"),
+            vec![b'a'; WALK_FILE_CAP as usize],
+        )
+        .unwrap();
+
+        let found = ws.usages("held", 100).unwrap();
+        assert!(
+            found.groups.is_empty(),
+            "every hit was in a skipped file: {found:?}"
+        );
+        assert_eq!(found.scanned, 1, "only the file at the cap was scanned");
+        assert_eq!(found.skipped, 3, "both NUL files and the over-cap file");
+        assert!(!found.more);
+        let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// The prefilter is a byte test in front of the lossy-decode rule, not a
+    /// replacement for it: invalid bytes before the needle still decode to the
+    /// line the rule always saw, a needle holding U+FFFD falls back to the
+    /// decoded scan (lossy replacement can produce that character from bytes
+    /// the file does not hold), and a needle longer than the cap can never fit
+    /// in a scanned file.
+    #[test]
+    fn a_usage_walk_keeps_lossy_matches_and_falls_back_for_fffd_symbols() {
+        let ws = temp_workspace("usage-lossy");
+        fs::write(ws.root().join("latin1.rs"), b"caf\xe9 = held;\n").unwrap();
+        fs::write(ws.root().join("stray.txt"), b"a \xff b\n").unwrap();
+
+        let found = ws.usages("held", 100).unwrap();
+        assert_eq!(found.scanned, 2);
+        assert_eq!(found.skipped, 0);
+        assert_eq!(found.groups.len(), 1);
+        assert_eq!(found.groups[0].file, "latin1.rs");
+        assert_eq!(found.groups[0].rows[0].line, 1);
+
+        let replacement = ws.usages("\u{FFFD}", 100).unwrap();
+        assert_eq!(replacement.scanned, 2);
+        assert_eq!(replacement.skipped, 0);
+        assert_eq!(replacement.groups.len(), 1);
+        assert_eq!(replacement.groups[0].file, "stray.txt");
+        assert_eq!(replacement.groups[0].rows[0].line, 1);
+        assert!(
+            replacement.groups[0].rows[0].text.contains('\u{FFFD}'),
+            "{:?}",
+            replacement.groups[0].rows[0]
+        );
+
+        // The fallback keeps the NUL and cap rules.
+        fs::write(ws.root().join("blob.bin"), b"\xff\0\n").unwrap();
+        let skipped = ws.usages("\u{FFFD}", 100).unwrap();
+        assert_eq!(skipped.scanned, 2);
+        assert_eq!(skipped.skipped, 1);
+        assert_eq!(skipped.groups.len(), 1);
+
+        let long = "x".repeat(WALK_FILE_CAP as usize + 1);
+        let none = ws.usages(&long, 10).unwrap();
+        assert_eq!(none.hits(), 0);
+        assert_eq!(none.scanned, 2, "every text file was still counted");
+        assert_eq!(none.skipped, 1);
+        let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// More than one batch of files: hits spread across early and late batches
+    /// come back in the walk's own order, with the same counters, and repeated
+    /// runs are equal byte for byte — the parallel scan is replayed
+    /// deterministically.
+    #[test]
+    fn a_usage_walk_over_many_batches_replays_in_walk_order() {
+        let ws = temp_workspace("usage-batches");
+        for n in 0..300 {
+            let body = match n {
+                3 => "held\n".to_string(),
+                70 => "let held = 1;\nheld\n".to_string(),
+                200 => "fn held() {}\n".to_string(),
+                299 => "held\n".to_string(),
+                _ => format!("let x{n} = 1;\n"),
+            };
+            fs::write(ws.root().join(format!("f{n:04}.txt")), body).unwrap();
+        }
+        let expected = ws.usages("held", 100).unwrap();
+        assert_eq!(expected.scanned, 300);
+        assert_eq!(
+            expected
+                .groups
+                .iter()
+                .map(|group| group.file.as_str())
+                .collect::<Vec<_>>(),
+            vec!["f0003.txt", "f0070.txt", "f0200.txt", "f0299.txt"]
+        );
+        assert_eq!(
+            expected
+                .groups
+                .iter()
+                .map(|group| group.rows.len())
+                .collect::<Vec<_>>(),
+            vec![1, 2, 1, 1]
+        );
+        assert_eq!(expected.hits(), 5);
+        assert!(!expected.more);
+        for _ in 0..5 {
+            assert_eq!(
+                ws.usages("held", 100).unwrap(),
+                expected,
+                "batches replay deterministically"
+            );
+        }
+        let miss = ws.usages("absent_needle", 100).unwrap();
+        assert_eq!(miss.scanned, 300);
+        assert!(miss.groups.is_empty());
+        assert_eq!((miss.skipped, miss.unnamed), (0, 0));
+        let _ = fs::remove_dir_all(ws.root());
+    }
+
+    /// The cap stops in the middle of the batch stream with the same counters
+    /// as a sequential walk: every file up to and including the overflow file
+    /// is counted, and no later batch is pulled in.
+    #[test]
+    fn a_usage_cap_stops_across_batches_with_the_same_counters() {
+        let ws = temp_workspace("usage-batch-cap");
+        for n in 0..300 {
+            fs::write(ws.root().join(format!("f{n:04}.txt")), "held\n").unwrap();
+        }
+        let found = ws.usages("held", 150).unwrap();
+        assert_eq!(found.hits(), 150);
+        assert!(found.more);
+        assert_eq!(found.groups.len(), 150);
+        assert_eq!(
+            found.scanned, 151,
+            "the overflow file was counted and the rest were not"
+        );
+        assert_eq!(found.groups.last().unwrap().file, "f0149.txt");
+        assert_eq!((found.skipped, found.unnamed), (0, 0));
+        assert_eq!(ws.usages("held", 150).unwrap(), found);
         let _ = fs::remove_dir_all(ws.root());
     }
 

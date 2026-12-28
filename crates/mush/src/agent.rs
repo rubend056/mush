@@ -6844,25 +6844,22 @@ fn list_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, 
 ///
 /// **No argument narrows the walk**, and that is a decision, not an omission.
 /// `path` would make this a text search with a different match; the question
-/// this tool exists to answer — who uses this? — is about the whole workspace,
-/// and a scoped question is `shell`'s (`rg -n -w`), which has the path
-/// and the pattern. There is no case knob because a symbol's spelling *is* the
+/// this tool exists to answer — who uses this? — is about the whole workspace.
+/// There is no case knob because a symbol's spelling *is* the
 /// thing (`Write` and `write` are different names), and no `word` toggle
 /// because the word rule is the tool: turning it off is a text search by
 /// another name.
 ///
 /// The cap is [`USAGES_LIMIT`], sized to a readable result rather than a second
 /// policy: the unit differs (rows, grouped by file), the budget does not. The
-/// walk stops at the first row it cannot keep and the result says the road that
-/// shows the rest — `rg -n -w` spells the same boundary the rule does.
+/// walk stops at the first row it cannot keep, and the result says the list
+/// was capped — how many hits it kept, and that more were found.
 fn usages_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String, String> {
     let symbol = tools::arg_string(args, "symbol")?;
     let found = actor.ws.usages(&symbol, USAGES_LIMIT)?;
     let mut notes = Vec::new();
     if found.more {
-        notes.push(format!(
-            "the first {USAGES_LIMIT} hits — shell (`rg -n -w`) reads the rest"
-        ));
+        notes.push(format!("the first {USAGES_LIMIT} hits — more were found"));
     }
     if found.skipped > 0 {
         notes.push(skipped_note(found.skipped));
@@ -6898,9 +6895,9 @@ fn usages_tool(actor: &Actor, state: &ActorState, args: &Value) -> Result<String
     if notes.is_empty() {
         return Ok(truncate_for_model(out, cap));
     }
-    // The notes are the answer's honesty — what the walk could not read, and
-    // the road around it — so the rows are cut with the notes' room already
-    // kept, the same trade `Outline::render` makes for its closing note: a cut
+    // The notes are the answer's honesty — what the walk could not read — so
+    // the rows are cut with the notes' room already kept, the same trade
+    // `Outline::render` makes for its closing note: a cut
     // whose "what I could not read" sentence fell off the end says nothing
     // about what it left. The reserve is wider than the notes because
     // `truncate_for_model`'s own marker (about a hundred bytes) lands between
@@ -6951,30 +6948,31 @@ fn usages_group_header(group: &FileUsages) -> String {
     header
 }
 
-/// The files a walk did not open, as a sentence. One function for both
-/// numbers, because English will not take one: the note is not decoration — it
-/// is the difference between "the symbol is not here" and "I did not look".
+/// The files a walk did not open, as a sentence: how many, and why. One
+/// function for both numbers, because English will not take one: the note is
+/// not decoration — it is the difference between "the symbol is not here" and
+/// "I did not look".
 fn skipped_note(skipped: usize) -> String {
     let cap = WALK_FILE_CAP / (1024 * 1024);
     if skipped == 1 {
-        format!("1 file was skipped (binary or over {cap} MB); shell (`rg`) reads it")
+        format!("1 file was skipped (binary or over {cap} MB)")
     } else {
-        format!("{skipped} files were skipped (binary or over {cap} MB); shell (`rg`) reads them")
+        format!("{skipped} files were skipped (binary or over {cap} MB)")
     }
 }
 
-/// The files neither a listing nor a usages walk could name, as a sentence. A name
-/// the model cannot pass back to `read_file` is worse than absent when it is
-/// carried: it reads as a file and opens as nothing, and a match under it would
-/// be a dead end. So the name is not shown; the count is, and the shell is the
-/// road that reaches it, names and all.
+/// The files neither a listing nor a usages walk could name, as a sentence:
+/// how many, and why the name cannot travel. A name the model cannot pass back
+/// to `read_file` is worse than absent when it is carried: it reads as a file
+/// and opens as nothing, and a match under it would be a dead end. So the name
+/// is not shown; the count is.
 fn unnamed_note(unnamed: usize) -> String {
     let why = "a line break in the name, bytes that are not UTF-8, or leading/trailing whitespace \
                the tools' own trim would drop";
     if unnamed == 1 {
-        format!("1 file was not named ({why}); shell (`ls -b`, `rg`) reads it")
+        format!("1 file was not named ({why})")
     } else {
-        format!("{unnamed} files were not named ({why}); shell (`ls -b`, `rg`) reads them")
+        format!("{unnamed} files were not named ({why})")
     }
 }
 
@@ -10137,8 +10135,7 @@ mod tests {
     fn a_capped_usages_row_says_its_counts_are_floors() {
         let result = "usages of `held` — 200 hits in 1 file (textual, word-boundary matching — \
                       not a compiler's answer)\n\nmany/held.txt — 200 hits\n  1  held\n  2  \
-                      held\n[mush: the first 200 hits — shell (`rg -n -w`) reads the \
-                      rest]";
+                      held\n[mush: the first 200 hits — more were found]";
         let facts = digest(
             ToolName::Usages,
             &json!({"symbol": "held"}),
@@ -15834,8 +15831,8 @@ mod tests {
     /// A usages miss is the sentence the rule owes: how many files were read,
     /// what could not be read, and the rule's own confession — never a bare
     /// "no usages", which a model reads as "the symbol is not here". A capped
-    /// walk says the road that shows the rest, and that road's `-w` is the same
-    /// boundary the rule is built from.
+    /// walk says the list was capped and that more were found, without naming
+    /// another tool to reach for.
     #[test]
     fn a_usages_miss_says_what_it_read_and_what_it_could_not() {
         let (actor, _mailbox) = test_actor("usages-miss");
@@ -15865,11 +15862,14 @@ mod tests {
             miss.contains("1 file was skipped (binary or over 2 MB)"),
             "a miss never reads as `the symbol is not here` while a file was skipped: {miss}"
         );
-        assert!(miss.contains("shell"), "names the road: {miss}");
+        assert!(
+            !miss.contains("rg") && !miss.contains("shell"),
+            "a miss names no competing tool: {miss}"
+        );
 
         // The cap of 200 is reached by one file: the group keeps the rows the
-        // cap pays for, the note names the road that prints the rest, and the
-        // skip that was seen before the cap still rides along.
+        // cap pays for, the note says more were found, and the skip that was
+        // seen before the cap still rides along.
         fs::create_dir_all(actor.ws.root().join("many")).unwrap();
         // Rows long enough that the 200 the walk keeps overrun the result cap.
         let mut big = String::new();
@@ -15888,14 +15888,53 @@ mod tests {
         assert!(capped.contains("[mush: output truncated at "), "{capped}");
         assert!(
             capped.contains(
-                "[mush: the first 200 hits — shell (`rg -n -w`) reads the rest; 1 file \
-                 was skipped (binary or over 2 MB); shell (`rg`) reads it]"
+                "[mush: the first 200 hits — more were found; 1 file \
+                 was skipped (binary or over 2 MB)]"
             ),
             "{capped}"
         );
         assert!(
+            !capped.contains("shell"),
+            "the notes name no competing tool: {capped}"
+        );
+        assert!(
             capped.ends_with(']'),
             "the notes close the answer: {capped}"
+        );
+        let _ = fs::remove_dir_all(actor.ws.root());
+    }
+
+    /// The notes name counts and reasons and no competing tool: a skipped
+    /// file and an unnamed file each say their fact without pointing the model
+    /// at `rg` or `shell`, and the shared unnamed note says the same thing in
+    /// a listing.
+    #[test]
+    fn usages_notes_state_their_counts_and_offer_no_other_tool() {
+        let (actor, _mailbox) = test_actor("usages-notes");
+        fs::write(actor.ws.root().join("held.txt"), "held\n").unwrap();
+        fs::write(actor.ws.root().join("blob.bin"), b"held\0").unwrap();
+        fs::write(actor.ws.root().join("bad\nname.txt"), "held\n").unwrap();
+        let mut state = ActorState::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut call =
+            |tool: ToolName, args: Value| exec_tool(&actor, &mut state, tool, &args, &cancel);
+
+        let miss = call(ToolName::Usages, json!({ "symbol": "missing" })).unwrap();
+        assert!(
+            miss.contains("1 file was skipped (binary or over 2 MB)"),
+            "{miss}"
+        );
+        assert!(miss.contains("1 file was not named ("), "{miss}");
+        assert!(
+            !miss.contains("rg") && !miss.contains("shell") && !miss.contains("ls -b"),
+            "the notes offer no competing tool: {miss}"
+        );
+
+        let listed = call(ToolName::ListFiles, json!({})).unwrap();
+        assert!(listed.contains("1 file was not named ("), "{listed}");
+        assert!(
+            !listed.contains("rg") && !listed.contains("shell") && !listed.contains("ls -b"),
+            "the shared note offers no competing tool: {listed}"
         );
         let _ = fs::remove_dir_all(actor.ws.root());
     }

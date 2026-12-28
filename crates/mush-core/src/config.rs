@@ -599,11 +599,11 @@ pub fn host_of(url: &str) -> &str {
 }
 
 /// Tokens every request reserves for the tool schemas. The eleven schemas
-/// serialise to 7,653 bytes — ~7.7 kB, ~2.6 K tokens at the 3 bytes/token
+/// serialise to 7,824 bytes — ~7.8 kB, ~2.6 K tokens at the 3 bytes/token
 /// heuristic — against the bound `prompt`'s `schemas_fit_the_budget_reserve`
 /// test enforces (`SCHEMA_TOKENS * 3` = 9,000 bytes): the reserve rounds up, so
 /// the round number is the reserve and not the measurement, and the schemas have
-/// ~1.4 kB of room before a growth is what moves the number.
+/// ~1.2 kB of room before a growth is what moves the number.
 ///
 /// The schemas are context paid on *every* request, so this is a real cost.
 /// Ownership keeps it down: the prompts carry how to work (the rules, the
